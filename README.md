@@ -53,10 +53,11 @@ where your cursor is: here, at the Claude Code prompt.
 
 ### Find a dictation again
 
-The menu bar icon keeps your last 30 dictations. Click one to copy it.
+The menu bar icon keeps your last 30 dictations. Click one to paste it where your cursor is
+(on Windows, to copy it).
 
 <p align="center">
-  <img src=".github/assets/history.gif" width="620" alt="The menu bar icon's History submenu lists the latest dictations; clicking one copies it">
+  <img src=".github/assets/history.gif" width="620" alt="The menu bar icon's History submenu lists the latest dictations; clicking one pastes it">
 </p>
 
 ### Take notes of a call (macOS 26)
@@ -69,8 +70,25 @@ under **Notes** in the menu and in Settings. Transcription runs on your Mac (not
 [Parakeet](https://huggingface.co/FluidInference/parakeet-ultra-coreml), a free speech model for 25
 European languages, which Note Taker asks to download (about 610 MB) the first
 time it records; other languages, and Intel Macs, use Apple's speech recogniser. Pick the language in
-Settings › Notes, or switch it on a note while it records. Use headphones, or your microphone hears the
-other side too.
+Settings › Notes, or switch it on a note while it records; in Automatic, each side's language is
+settled from its own first lines. What you dictate to Claude during a call stays out of the note. Use
+headphones, or your microphone hears the other side too.
+
+Connect your calendar in Settings › Notes and a note takes the title of the meeting it records and
+lists who was invited; Claude uses their names to spell them and tell the speakers apart. It reads the
+Calendar app's calendars, so a Google account added in System Settings › Internet Accounts works
+without a Google sign-in of its own.
+
+While it records, Note Taker also keeps screenshots of the screen the call is on, so what you share
+is kept as well as what others share. A half-transparent Claude Whisper badge at the bottom of that
+screen shows which one; drag it to another screen to take them there. It looks every 3 seconds and
+keeps a picture only when what is shown changes (a new slide, another page), not the faces; Claude
+Whisper's own windows are left out. They appear between the transcript lines; click one to see it
+large and zoom in, or the trash in its corner to delete it. The comparison runs on your Mac, and the pictures stay there. The note's chip
+switches to another screen or to just one window (a browser window then pauses on other tabs); turn
+them off in Settings › Notes;
+when the Screen Recording permission is missing, a notification at the start of a recording offers to
+allow it.
 
 ### Make it yours
 
@@ -120,6 +138,8 @@ To build either app yourself, see [CONTRIBUTING.md](CONTRIBUTING.md).
   what you said is kept in History.
 - **Improve** removes fillers and self-corrections ("option 2, no, option 1" → "option 1") and fixes
   punctuation, keeping your words and language. It adds about a second.
+- **Settings › Keywords** (macOS) lists the names and terms you dictate, so they come out spelled
+  right; it works with Improve off too.
 - With **Paste and press Return** in Settings (**Auto-send** on Windows), a dictation you held the
   key for is sent straight away; a locked one is only pasted.
 

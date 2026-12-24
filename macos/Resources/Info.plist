@@ -28,6 +28,10 @@
 	<true/>
 	<key>NSAudioCaptureUsageDescription</key>
 	<string>Note Taker transcribes the other people on your call from the sound your Mac plays.</string>
+	<key>NSCalendarsFullAccessUsageDescription</key>
+	<string>Note Taker names a note after the calendar meeting it records and lists who was invited.</string>
+	<key>NSCalendarsUsageDescription</key>
+	<string>Note Taker names a note after the calendar meeting it records and lists who was invited.</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>Claude Whisper's hidden Claude Code session records your voice while you dictate.</string>
 </dict>

@@ -1,6 +1,6 @@
 import Foundation
 
-// Tests for RefinerProtocol, CleanupMode, ImproveKey, SessionSettings, Release and the Note Taker's notes. Plain swiftc (no Xcode project or package): run with ./test.sh.
+// Tests for RefinerProtocol, Keywords, TranscriptWait, CleanupMode, ImproveKey, SessionSettings, Release and the Note Taker's notes. Plain swiftc (no Xcode project or package): run with ./test.sh.
 
 var failures = 0
 
@@ -87,6 +87,83 @@ do {
     check(![neutral, german, RefinerProtocol.systemPrompt(language: "russian")].contains { $0.contains("ой ні") || $0.contains("Ukrainian") },
           "other languages get no Ukrainian examples")
     check(!neutral.contains("Russian"), "the prompt assumes nothing about Russian")
+}
+
+// TranscriptWait
+do {
+    func done(_ since: String, last: String? = nil, quiet: TimeInterval = 0.2, elapsed: TimeInterval = 0.5) -> Bool {
+        TranscriptWait.isDone(since: since, lastChunk: last ?? since, quiet: quiet, elapsed: elapsed)
+    }
+    // The notice of the dictation before, drawn again with this one's text.
+    let stale = "давай зробимо так, щоб лінія рухалась Transcribing… чи щось типу такого. No speech detected."
+    check(!done(stale, quiet: 0.05), "an old no-speech notice doesn't end a dictation being transcribed")
+    check(!done(stale, quiet: 0.3), "nor a moment later")
+    check(done(stale + " чи щось типу такого.", last: " чи щось типу такого."), "it is done once the text has settled")
+    check(!done("No speech detected.", quiet: 0.2, elapsed: 0.2), "the old notice may come before the transcribing status")
+    check(done("Transcribing… Try \"edit\" No speech detected.", last: "No speech detected."), "a real no-speech notice ends quickly")
+    check(done("Transcribing… No speech detected.", quiet: 0.7, elapsed: 1), "also when it came together with the status")
+    check(done("Transcribing… текст", last: "текст") && done("processing текст", last: "текст"), "a settled transcript is done")
+    check(!done("Transcribing…", quiet: 1, elapsed: 2) && !done("текст", quiet: 1, elapsed: 2), "one still transcribed, or with no status yet, is not")
+    check(done("текст", quiet: 1, elapsed: 2.6) && done("Transcribing…", quiet: 0, elapsed: 21), "the wait ends in any case")
+}
+
+// Names that only sound like a keyword
+do {
+    let names = ["Kubernetes", "Terraform", "SignalR", "Develop", "Vitest", "envelope", "DocuSign", "Pull Request"].map { Keyword(word: $0) }
+    func fixed(_ text: String) -> String { Keywords.fix(text, names).text }
+    for heard in ["кубернейтіс", "Cubernetis", "губернетіс", "кубернетесом", "Кубернетес", "kubernets"] {
+        check(fixed("разом із \(heard), так?") == "разом із Kubernetes, так?", "\(heard) sounds like Kubernetes")
+    }
+    check(fixed("тераформ і докусайн, тера-форму") == "Terraform і DocuSign, Terraform", "so do other names, also split by a hyphen")
+    for kept in ["гості винести сказати JSON Azure HTTPS", "signal, developer, develop, envelopes", "terraform-ui, з Terraform", "decision design signature",
+                 "kubernets.com /kubernets @kubernets kubernets_1", "губернатор платформа трансформувати"] {
+        check(fixed(kept) == kept, "left alone: \(kept)")
+    }
+    check(fixed("👍 кубернейтіс 👍") == "👍 Kubernetes 👍" && fixed("") == "", "the text around stays")
+}
+
+// MixedUpWords
+do {
+    let fix = MixedUpWords.fix
+    check(fix("Чи можемо обмежити цей pull request?") == "Чи можемо вмержити цей pull request?", "a pull request is merged, not limited")
+    check(fix("Глянь pull-request. Він обмежений? Обмеж його, обмежимо, обмежився") == "Глянь pull-request. Він вмержений? Обмеж його, вмержимо, вмержився",
+          "in every form, anywhere in the dictation")
+    check(fix("Обмежити цю гілку в develop") == "Вмержити цю гілку в develop", "the capital stays")
+    for kept in ["Треба обмежити доступ до файлів", "У цьому pull request є обмеження", "В pull request треба обмежити цей доступ", ""] {
+        check(fix(kept) == kept, "left alone: \(kept)")
+    }
+}
+
+// Keywords
+
+do {
+    let list = [Keyword(word: "Grafana", heardAs: "Garfana, графан*, graph-ана, grafanna"), Keyword(word: "DocuSign", heardAs: "докусайн*"),
+                Keyword(word: "PowerForm", heardAs: "power form"), Keyword(word: "Link", heardAs: "лінк"), Keyword(word: "RFC02", heardAs: "RFCO2"),
+                Keyword(word: "Broken", heardAs: " , *, ")]
+    func fixed(_ text: String) -> String { Keywords.fix(text, list).text }
+    check(fixed("Чи графани це, чи RFCO2?") == "Чи Grafana це, чи RFC02?", "variants become the keyword")
+    check(fixed("з докусайном, (Докусайн)") == "з DocuSign, (DocuSign)", "* takes any ending, whatever the capitals")
+    check(fixed("для graph ана і Graph-ана") == "для Grafana і Grafana", "a space and a hyphen match each other")
+    check(fixed("лінк, лінкор") == "Link, лінкор", "without * only whole words match")
+    check(fixed("docusign і rfc02") == "DocuSign і RFC02", "capitals and digits inside a word are put right")
+    check(fixed("this link") == "this link", "an ordinary word keeps its capitals")
+    check(fixed("mail@docusign.com docusign.net/docusign") == "mail@docusign.com docusign.net/docusign", "addresses are left alone")
+    check(fixed("Готово docusign.") == "Готово DocuSign.", "a full stop ends a word")
+    check(Keywords.fix("DocuSign, Garfana", list).count == 1, "only changes are counted")
+    check(Keywords.fix("текст 👍 Garfana 👍", list).text == "текст 👍 Grafana 👍", "emoji around a match survive")
+    check(fixed("a * b, c") == "a * b, c" && Keywords.fix("x", []).text == "x", "empty variants match nothing")
+    check(Keywords.fix("a.b c++", [Keyword(word: "Z", heardAs: "a.b"), Keyword(word: "Y", heardAs: "axb")]).text == "Z c++", "variants are not patterns")
+
+    check(Keywords.hintBranch(list) == "Grafana-Docusign-Powerform-Link/RFC02-Broken", "the hint branch has the words without inner capitals")
+    check(Keywords.hintBranch([Keyword(word: "General Task"), Keyword(word: "7b ~^: ..general")]) == "General-Task", "phrases are split, short and repeated words left out")
+    check(Keywords.hintBranch([]) == nil && Keywords.hintBranch([Keyword(word: "..")]) == nil, "no keywords, no hints")
+    check(Keywords.hintBranch((0..<90).map { Keyword(word: "word\($0)") })?.split { "-/".contains($0) }.count == Keywords.hintLimit, "hints stop at the limit")
+    let long = Keywords.hintBranch((0..<90).map { Keyword(word: String(repeating: "ї", count: 28) + "\($0)") }) ?? ""
+    check(!long.isEmpty && long.utf8.count < 900 && long.split(separator: "/").allSatisfy { $0.utf8.count <= 255 }, "the hint branch fits git's limits")
+
+    let prompt = RefinerProtocol.systemPrompt(language: "", keywords: ["Grafana", "RFC02"])
+    check(prompt.contains("Grafana, RFC02"), "the cleanup prompt lists the keywords")
+    check(!RefinerProtocol.systemPrompt(language: "").contains("Keywords:"), "and says nothing about them when there are none")
 }
 
 // CleanupMode
@@ -284,6 +361,18 @@ do {
     check(note.unimproved.count == 2, "a record that grew is improved again")
     note.improvedLengths = nil
     check(note.unimproved.count == 1, "notes improved before lengths were kept count as improved")
+
+    // After the call: whether Claude's clean-up and summary still have to run.
+    var raw = Note(started: Date(), locale: "en-US", segments: [NoteSegment(speaker: .me, start: 0, end: 2, text: "hi")])
+    check(raw.needsProcessing(improves: true), "a note never cleaned up nor summarized needs it")
+    check(!Note(started: Date(), locale: "en-US", segments: []).needsProcessing(improves: true), "an empty note doesn't")
+    raw.summary = "Said hi."
+    check(raw.needsProcessing(improves: true), "summarized but not cleaned up: still needs it")
+    check(!raw.needsProcessing(improves: false), "unless cleaning up is off in Settings")
+    raw.improved = Dictionary(uniqueKeysWithValues: raw.records.map { ($0.id.uuidString, [NoteUtterance(speaker: "Me", text: "Hi.")]) })
+    check(!raw.needsProcessing(improves: true), "cleaned up and summarized: done")
+    raw.summary = nil
+    check(raw.needsProcessing(improves: false), "no summary: needs it")
 }
 
 // Note Taker: cleanup
@@ -430,17 +519,42 @@ do {
 // The language of a call in Automatic, from its first lines
 
 do {
+    let ukrainian = [
+        "А ти там вказав, як під'єднати МСП, що кудись стукатися?",
+        "Я логаю в Харвест, а потім з Харвесту заходжу на апку, я собі просто синхронізую все",
+        "Ти клікаєш одну кнопочку справа зверху, і все синхронізується повторно, дублікатів немає.",
+        "Добре, тоді давай завтра зранку ще раз пройдемося по задачах і подивимось, що лишилось на цей спринт.",
+        "Я думаю, що бекенд уже готовий, але логін на стейджингу ще треба перевірити руками.",
+    ]
     var d = LanguageDetector()
     check(d.add("Привіт, як справи?") == nil, "one short line is not enough to tell the language")
+    check(d.add(ukrainian[0]) == nil && d.add(ukrainian[1]) == nil, "nor are two or three: a few lines of one side")
     _ = d.add("So do you die? No, okay.")
-    _ = d.add("А ти там вказав, як під'єднати МСП, що кудись стукатися?")
-    let found = d.add("Я логаю в Харвест, а потім з Харвесту заходжу на апку, я собі просто синхронізую все")
-        ?? d.add("Ти клікаєш одну кнопочку справа зверху, і все синхронізується повторно, дублікатів немає.")
+    var found: String?
+    for line in ukrainian.dropFirst(2) where found == nil { found = d.add(line) }
     check(found == "uk", "a Ukrainian call with an English phrase is Ukrainian")
     var e = LanguageDetector()
-    let english = e.add("Okay, so let's go through the release plan for this week and see what's left.")
-        ?? e.add("I think the backend part is done, but we still need to test the login on staging.")
-    check(english == "en", "an English call is English")
+    let english = ["Okay, so let's go through the release plan for this week and see what's left.",
+                   "I think the backend part is done, but we still need to test the login on staging.",
+                   "Mary said the designs are ready, so the frontend can start on Monday if nothing else comes up.",
+                   "Let's also check the numbers from last month before we send the report to the client.",
+                   "And can someone ping the infrastructure team about the database migration window?"]
+    var heard: String?
+    for line in english where heard == nil { heard = e.add(line) }
+    check(heard == "en", "an English call is English")
+}
+
+// Dictating to Claude during a call
+
+do {
+    let t0 = Date(timeIntervalSince1970: 1_800_000_000)
+    var gate = DictationGate()
+    check(!gate.isActive(now: t0), "not dictating")
+    gate.began()
+    check(gate.isActive(now: t0.addingTimeInterval(30)), "dictating while the key is held or locked")
+    gate.ended(now: t0.addingTimeInterval(30))
+    check(gate.isActive(now: t0.addingTimeInterval(30.3)), "the last words trail off just after the key is let go")
+    check(!gate.isActive(now: t0.addingTimeInterval(31)), "then the microphone counts again")
 }
 
 // The microphone and the call play equally loud
@@ -506,6 +620,218 @@ do {
     check(call.check(callAppRecording: false, now: start + 35) == nil, "let go again")
     check(call.check(callAppRecording: false, now: start + 46) == "the call app let go of the microphone",
           "10 s after the call app let go of the microphone, the call is over")
+}
+
+// Calendar meetings
+
+do {
+    let t0 = Date(timeIntervalSince1970: 1_800_000_000)
+    func at(_ minutes: Double) -> Date { t0.addingTimeInterval(minutes * 60) }
+    let standup = MeetingCandidate(start: at(0), end: at(30), isCall: true, value: "standup")
+    let next = MeetingCandidate(start: at(30), end: at(60), isCall: true, value: "next")
+    let focus = MeetingCandidate(start: at(0), end: at(120), isCall: false, value: "focus")
+    check(MeetingCandidate.best([standup, next], from: at(10), to: at(10)) == "standup", "a note started during a meeting belongs to it")
+    check(MeetingCandidate.best([standup, next], from: at(29), to: at(29)) == "next", "a minute before the next meeting, the next one")
+    check(MeetingCandidate.best([standup, next], from: at(-4), to: at(-4)) == "standup", "a few minutes early counts")
+    check(MeetingCandidate.best([standup], from: at(-20), to: at(-20)) == nil, "too early is no meeting yet")
+    check(MeetingCandidate.best([focus], from: at(10), to: at(10)) == nil, "an event nobody else is in and with no call link is not a meeting")
+    check(MeetingCandidate.best([standup, next], from: at(25), to: at(58)) == "next", "after the call, the meeting it overlapped most")
+
+    let meeting = NoteMeeting(title: "Weekly sync", start: at(0), end: at(30), calendar: "work@example.com",
+                              attendees: [NoteAttendee(name: "Olena Petrenko", email: "olena@example.com"), NoteAttendee(name: nil, email: "tim@example.com")],
+                              me: "Viacheslav")
+    check(meeting.context == "<meeting>\nCalendar event: Weekly sync\nMe: Viacheslav\nInvited: Olena Petrenko <olena@example.com>, tim@example.com\n</meeting>\n",
+          "Claude is told the meeting and who was invited")
+    check(NoteSummaryProtocol.input(transcript: "Me: Hi", meeting: meeting).hasPrefix("<meeting>\nCalendar event: Weekly sync"), "the summary gets the meeting")
+    check(NoteImproveProtocol.input([], meeting: meeting).hasPrefix("<meeting>"), "the clean-up gets the meeting")
+    check(NoteSummaryProtocol.input(transcript: "Me: Hi") == "<transcript>\nMe: Hi\n</transcript>", "no meeting, no meeting block")
+
+    var note = Note(started: at(0), locale: "en-US")
+    note.title = "Claude's"
+    note.meeting = meeting
+    check(note.displayTitle == "Weekly sync", "a note is named after its meeting before Claude's title")
+    note.name = "Mine"
+    check(note.displayTitle == "Mine", "the name typed wins over the meeting")
+    let saved = try! JSONDecoder().decode(Note.self, from: JSONEncoder().encode(note))
+    check(saved.meeting == meeting, "the meeting is saved with the note")
+}
+
+// Screenshots: when the window changed
+
+/// A 64×36 grid: a light page with dark "text" cells placed by `seed`, so another seed is another slide.
+func slide(_ seed: Int) -> [UInt8] {
+    (0..<ShotDetector.height).flatMap { y in
+        (0..<ShotDetector.width).map { x in (x + seed * 7) % 5 == 0 && y % 3 == 0 ? UInt8(40) : UInt8(230) }
+    }
+}
+
+/// Cells in the rectangle get new random values every frame, like a live video tile.
+var shotRandom: UInt32 = 12345
+func withVideo(_ grid: [UInt8], width: Int, height: Int) -> [UInt8] {
+    var grid = grid
+    for y in 0..<height {
+        for x in 0..<width {
+            shotRandom = shotRandom &* 1103515245 &+ 12345
+            grid[y * ShotDetector.width + x] = UInt8(truncatingIfNeeded: shotRandom >> 16)
+        }
+    }
+    return grid
+}
+
+func saves(_ detector: inout ShotDetector, _ frames: [[UInt8]]) -> [Bool] { frames.map { detector.add($0) } }
+
+do {
+    var d = ShotDetector()
+    let first = saves(&d, Array(repeating: slide(1), count: 6))
+    check(first.filter { $0 }.count == 1, "a slide shown for a while is saved once")
+    check(first.firstIndex(of: true) == 3, "after a few frames, once it is known what moves")
+    check(!saves(&d, Array(repeating: slide(1), count: 10)).contains(true), "the same slide is not saved again")
+
+    let mix = slide(1).indices.map { $0 % 2 == 0 ? slide(2)[$0] : slide(1)[$0] }
+    let next = saves(&d, [mix] + Array(repeating: slide(2), count: 4))
+    check(next[0] == false && next[1] == false, "not while the slide is changing")
+    check(next.filter { $0 }.count == 1 && next[2], "the new slide is saved once it has settled")
+
+    // A page of small text, like a pull request: about 6 % of the cells show an edge at 64×36.
+    var sparse = ShotDetector()
+    let page = (0..<ShotDetector.height).flatMap { y in
+        (0..<ShotDetector.width).map { x in x % 11 == 0 && y % 4 == 0 ? UInt8(120) : UInt8(240) }
+    }
+    check(saves(&sparse, Array(repeating: page, count: 6)).filter { $0 }.count == 1, "a page of small text counts as content")
+
+    var faces = ShotDetector()
+    let dark = [UInt8](repeating: 40, count: ShotDetector.width * ShotDetector.height)
+    check(!saves(&faces, (0..<20).map { _ in withVideo(dark, width: 40, height: 30) }).contains(true),
+          "a gallery of video tiles on a plain background is never saved")
+
+    var shared = ShotDetector()
+    let withTile = saves(&shared, (0..<20).map { _ in withVideo(slide(3), width: 16, height: 12) })
+    check(withTile.filter { $0 }.count == 1, "a slide next to a live video tile is saved once, the tile doesn't add more")
+
+    var chosen = ShotDetector()
+    _ = saves(&chosen, Array(repeating: slide(4), count: 6))
+    chosen.restart()
+    check(saves(&chosen, Array(repeating: slide(4), count: 6)).filter { $0 }.count == 1,
+          "another window chosen: its first settled frame is saved")
+    chosen.resume()
+    check(!saves(&chosen, Array(repeating: slide(4), count: 6)).contains(true),
+          "after capture was paused, the slide saved before is not saved again")
+    check(saves(&chosen, Array(repeating: slide(5), count: 3)).filter { $0 }.count == 1,
+          "but a new one is")
+
+    // Switching between two apps (the call, the page being shown) and back to the page.
+    var back = ShotDetector()
+    _ = saves(&back, Array(repeating: slide(8), count: 6))
+    check(saves(&back, Array(repeating: slide(9), count: 4)).filter { $0 }.count == 1, "another page: kept")
+    check(!saves(&back, Array(repeating: slide(8), count: 4)).contains(true),
+          "back to a page kept earlier, not the last one: not kept again")
+    check(saves(&back, Array(repeating: slide(10), count: 4)).filter { $0 }.count == 1, "a page not seen before still is")
+}
+
+// Screenshots: the call itself is not kept
+
+/// A Meet-like gallery with cameras off: grey tiles with borders and an avatar circle each, static.
+func gallery() -> [UInt8] {
+    (0..<ShotDetector.height).flatMap { y in
+        (0..<ShotDetector.width).map { x -> UInt8 in
+            if x % 16 == 0 || y % 12 == 0 { return 20 }
+            let cx = x % 16 - 8, cy = y % 12 - 6
+            return cx * cx + cy * cy < 9 ? 180 : 70
+        }
+    }
+}
+
+do {
+    var call = ShotDetector()
+    call.restart(skipsFirst: true)
+    check(!saves(&call, Array(repeating: gallery(), count: 8)).contains(true), "a call window's gallery is not kept")
+    check(saves(&call, Array(repeating: slide(6), count: 4)).filter { $0 }.count == 1, "someone shares a slide: kept")
+    check(!saves(&call, Array(repeating: gallery(), count: 6)).contains(true), "the share ends, back to the gallery: not kept")
+
+    var blank = ShotDetector()
+    _ = saves(&blank, Array(repeating: slide(7), count: 6))
+    let empty = [UInt8](repeating: 0, count: ShotDetector.cells)
+    check(!saves(&blank, Array(repeating: empty, count: 6)).contains(true), "a change to an empty screen is not kept")
+}
+
+// Screenshots in the note
+
+do {
+    func shot(_ time: Double) -> NoteShot { NoteShot(time: time, file: "shots/\(time).heic", window: nil) }
+    let placed = ShotPlacement.place([shot(25), shot(1), shot(12), shot(14), shot(40)], after: [5, 10, 30])
+    check(placed.before.map(\.time) == [1], "a screenshot before the first line goes on top")
+    check(placed.after[0]?.map(\.time) == nil, "none while the first line was said")
+    check(placed.after[1]?.map(\.time) == [12, 14, 25], "several during one long line go under it, in time order")
+    check(placed.after[2]?.map(\.time) == [40], "after the last line, under it")
+    let improved = ShotPlacement.place([shot(9)], after: [4, 8.5, 8, 12])
+    check(improved.after[2]?.map(\.time) == [9], "lines are taken in the order shown, the last one started before it")
+    check(ShotPlacement.place([shot(3)], after: []).before.count == 1, "no lines yet: on top")
+
+    var note = Note(started: Date(timeIntervalSince1970: 1_000), locale: "en-US")
+    note.shots = [shot(12)]
+    let encoder = JSONEncoder(); encoder.dateEncodingStrategy = .iso8601
+    let decoder = JSONDecoder(); decoder.dateDecodingStrategy = .iso8601
+    let saved = try? decoder.decode(Note.self, from: encoder.encode(note))
+    check(saved?.shots == note.shots, "screenshots are saved with the note")
+    let old = #"{"id":"6F1D3A52-0000-4000-8000-000000000001","started":"2026-01-01T10:00:00Z","locale":"en-US","segments":[]}"#
+    check((try? decoder.decode(Note.self, from: Data(old.utf8)))?.shots == nil, "an older note without screenshots still opens")
+    let store = NoteStore(directory: URL(fileURLWithPath: "/tmp/notes"))
+    check(store.url(of: shot(12), in: note.id).path == "/tmp/notes/\(note.id.uuidString)/shots/12.0.heic",
+          "a screenshot's file is in the note's folder")
+}
+
+// Screenshots: which window
+
+do {
+    func window(_ id: UInt32, _ bundle: String, _ title: String, _ width: Double = 1200, _ height: Double = 800) -> ShotWindow {
+        ShotWindow(id: id, app: bundle, bundleID: bundle, title: title, width: width, height: height)
+    }
+    let windows = [window(1, "com.google.Chrome", "Inbox - Gmail", 1600, 1000),
+                   window(2, "com.google.Chrome", "Meet - abc-defg-hij"),
+                   window(3, "com.microsoft.teams2", "Weekly sync | Microsoft Teams"),
+                   window(4, "com.apple.Notes", "Meeting notes")]
+    check(ShotWindows.callWindow(in: windows, micApps: ["com.google.Chrome.helper"])?.id == 2,
+          "the call app's window that looks like a call, not its bigger one")
+    check(ShotWindows.callWindow(in: windows, micApps: ["com.microsoft.teams2"])?.id == 3, "a native call app's window")
+    check(ShotWindows.callWindow(in: [window(1, "com.google.Chrome", "Inbox", 800, 600), window(5, "com.google.Chrome", "Docs", 1600, 900)],
+                                 micApps: ["com.google.Chrome.helper"])?.id == 5, "no call-looking title: the call app's largest window")
+    check(ShotWindows.callWindow(in: windows, micApps: ["com.apple.WebKit.GPU"])?.id == nil, "Safari without a Safari window: none")
+    check(ShotWindows.callWindow(in: windows + [window(6, "com.apple.Safari", "Zoom Meeting")], micApps: ["com.apple.WebKit.GPU"])?.id == 6,
+          "Safari's calls come from WebKit")
+    check(ShotWindows.callWindow(in: windows, micApps: []) == nil, "no call app: no window")
+    check(ShotWindows.callWindow(in: windows, micApps: ["com.apple.Notes"])?.id == 4, "any app that holds the microphone")
+
+    check(ShotWindows.showsCall(title: "Inbox - Gmail", chosen: "Meet - abc-defg-hij", bundleID: "com.google.Chrome") == false,
+          "a browser switched to another tab is not the call")
+    check(ShotWindows.showsCall(title: "Meet - abc-defg-hij", chosen: "Meet - abc-defg-hij", bundleID: "com.google.Chrome"),
+          "and is again when it switches back")
+    check(ShotWindows.showsCall(title: "Quarterly plan - Google Slides", chosen: "Quarterly plan - Google Slides", bundleID: "com.google.Chrome"),
+          "a browser window chosen by hand counts with its own title")
+    check(ShotWindows.showsCall(title: "Chat | Microsoft Teams", chosen: "Weekly sync | Microsoft Teams", bundleID: "com.microsoft.teams2"),
+          "a native app is always the call")
+    let teams = [window(7, "com.microsoft.teams2", "Chat | Anna | Microsoft Teams", 1600, 1000),
+                 window(8, "com.microsoft.teams2", "Meeting with Anna | Microsoft Teams", 900, 600)]
+    check(ShotWindows.callWindow(in: teams, micApps: ["com.microsoft.teams2"])?.id == 8, "Teams: the meeting window, not the chat")
+    let zoom = [window(9, "us.zoom.xos", "Zoom Workplace", 1400, 900), window(10, "us.zoom.xos", "Zoom Meeting", 1000, 700)]
+    check(ShotWindows.callWindow(in: zoom, micApps: ["us.zoom.xos"])?.id == 10, "Zoom: the meeting, not the main window")
+    let docs = [window(11, "com.google.Chrome", "Meeting notes - Google Docs", 1600, 1000),
+                window(12, "com.google.Chrome", "Meet - abc-defg-hij", 1000, 700)]
+    check(ShotWindows.callWindow(in: docs, micApps: ["com.google.Chrome.helper"])?.id == 12, "\"Meeting notes\" is not a Meet call")
+    check(!ShotWindows.showsCall(title: "Meeting notes - Google Docs", chosen: "Meet - abc-defg-hij", bundleID: "com.google.Chrome"),
+          "and switching to that tab pauses the screenshots")
+    let meetApp = [window(13, "com.google.Chrome", "Example Ltd - Calendar - Week of November 30, 2026", 1312, 822),
+                   window(14, "com.google.Chrome.app.kjgfgldnnfoeklkmfkjfagphfepbbdan", "Meet - abc-defg-hij", 1000, 700)]
+    check(ShotWindows.callWindow(in: meetApp, micApps: ["com.google.Chrome.helper"])?.id == 14,
+          "Meet installed as a Chrome app: its own window, not the browser's")
+    check(ShotWindows.callWindow(in: [window(15, "com.google.Chrome.app.kjgfgldnnfoeklkmfkjfagphfepbbdan", "Meet - abc-defg-hij")],
+                                 micApps: ["com.apple.WebKit.GPU"]) == nil, "but not when another browser holds the microphone")
+    check(ShotWindows.autoWindow(in: meetApp, micApps: ["com.anthropic.claude-code"])?.id == 14,
+          "no call app on the microphone: a window that surely is a call, wherever it is")
+    check(ShotWindows.autoWindow(in: [window(16, "com.google.Chrome", "Zoom pricing - Google Search")], micApps: []) == nil,
+          "but not one that only mentions a call app")
+    check(ShotWindows.autoWindow(in: windows, micApps: ["com.microsoft.teams2"])?.id == 3, "the call app's window first")
+    check(window(2, "com.google.Chrome", "Meet - abc").label == "com.google.Chrome — Meet - abc"
+          && window(2, "com.google.Chrome", "").label == "com.google.Chrome", "the label names the app and the window")
 }
 
 print(failures == 0 ? "\nAll tests passed" : "\n\(failures) test(s) failed")

@@ -1,5 +1,6 @@
 import Foundation
 import NaturalLanguage
+import os
 
 /// The language Note Taker transcribes a call in. "auto" and the 25 languages of the Parakeet
 /// model (two-letter codes such as "uk") use Parakeet; anything else is an Apple locale such as
@@ -33,12 +34,13 @@ enum NoteLanguage {
     }
 }
 
-/// Settles the language of a call recorded in Automatic. Parakeet guesses each utterance on its
-/// own, so an English phrase in a Ukrainian call comes out in English; once the call's first
-/// lines show its language, the note keeps to it.
+/// Settles the language one side of a call recorded in Automatic speaks. Parakeet guesses each
+/// utterance on its own, so an English phrase in a Ukrainian call comes out in English; once a
+/// side's first lines show its language, that side keeps to it.
 struct LanguageDetector {
-    /// Letters heard before deciding: a few sentences.
-    var enough = 120
+    /// Letters heard before deciding: a few lines, so a phrase or two in another language (or
+    /// said to someone else) doesn't settle it.
+    var enough = 300
     /// How sure the guess has to be.
     var confidence = 0.7
     private var text = ""
@@ -54,6 +56,37 @@ struct LanguageDetector {
               probability >= confidence, NoteLanguage.parakeet.contains(language.rawValue) else { return nil }
         return language.rawValue
     }
+}
+
+/// Whether the user is dictating to Claude with Claude Whisper's own key: what they say then goes
+/// to Claude, not to the call, so Note Taker leaves the microphone out (as silence, to keep it in
+/// time with the call audio).
+struct DictationGate {
+    private var active = false
+    private var until = Date.distantPast
+
+    /// How long after the key is let go the last words still count as dictation.
+    static let trail: TimeInterval = 0.5
+
+    mutating func began() {
+        active = true
+    }
+
+    mutating func ended(now: Date = Date()) {
+        active = false
+        until = now.addingTimeInterval(Self.trail)
+    }
+
+    func isActive(now: Date = Date()) -> Bool { active || now < until }
+}
+
+/// The one gate the app sets and Note Taker's audio thread reads.
+enum Dictation {
+    private static let gate = OSAllocatedUnfairLock(initialState: DictationGate())
+
+    static func began() { gate.withLock { $0.began() } }
+    static func ended() { gate.withLock { $0.ended() } }
+    static var isActive: Bool { gate.withLock { $0.isActive() } }
 }
 
 /// Splits a stream of 16 kHz mono audio into utterances at pauses, for a model that transcribes
