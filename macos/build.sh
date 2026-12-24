@@ -47,7 +47,11 @@ esac
 echo "Built $APP ($ARCHS, signed with ${IDENTITY:-ad-hoc identity})"
 
 if $INSTALL; then
-  pkill -x "$EXE" 2>/dev/null && sleep 1 || true
+  # It quits through NSApp.terminate (a note being recorded is saved first), which can take a few
+  # seconds; opening the new copy before it has gone would only bring up the old one.
+  if pkill -x "$EXE" 2>/dev/null; then
+    for _ in $(seq 1 100); do pgrep -x "$EXE" >/dev/null || break; sleep 0.1; done
+  fi
   rm -rf "$HOME/Applications/$NAME.app"
   mkdir -p "$HOME/Applications"
   cp -R "$APP" "$HOME/Applications/"

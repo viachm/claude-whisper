@@ -49,9 +49,9 @@ enum RefinerProtocol {
 
     /// The cleanup instructions. `language` is the dictation language from Settings (a Claude Code
     /// language name such as "ukrainian"); when set, it says which language recognition ran in and
-    /// adds that language's examples, if there are any. Examples of one language in a prompt for
+    /// adds that language's examples, if there are any. `keywords` are the words from Settings › Keywords. Examples of one language in a prompt for
     /// another pull the model into translating, so they are only added for their own language.
-    static func systemPrompt(language: String) -> String {
+    static func systemPrompt(language: String, keywords: [String] = []) -> String {
         var prompt = """
             You turn dictated speech into the text the speaker meant to type. The user message holds a speech-to-text transcript in <transcript> tags and the name of the app it will be typed into in <app> tags.
 
@@ -76,6 +76,14 @@ enum RefinerProtocol {
 
                 """
             if let examples = languageExamples[language.lowercased()] { prompt += examples + "\n\n" }
+        }
+        if !keywords.isEmpty {
+            prompt += """
+                Keywords: the speaker often uses these names and terms: \(keywords.joined(separator: ", ")).
+                When something in the transcript sounds like one of them and the context fits, even when it was heard as other words or came out in another script, write it exactly as listed. Leave it alone when the speaker plainly meant something else, and never add a keyword that was not said.
+
+
+                """
         }
         prompt += """
             Also:
@@ -105,8 +113,8 @@ enum RefinerProtocol {
 
     /// No tools, MCP servers, settings files, skills or saved session: a plain, fast model call
     /// on the user's Claude Code login.
-    static func arguments(model: RefineModel, language: String) -> [String] {
-        ["-p", "--model", model.rawValue, "--effort", "low", "--system-prompt", systemPrompt(language: language),
+    static func arguments(model: RefineModel, language: String, keywords: [String] = []) -> [String] {
+        ["-p", "--model", model.rawValue, "--effort", "low", "--system-prompt", systemPrompt(language: language, keywords: keywords),
          "--tools", "", "--strict-mcp-config", "--setting-sources", "", "--disable-slash-commands",
          "--no-session-persistence", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose"]
     }

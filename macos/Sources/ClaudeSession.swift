@@ -14,6 +14,8 @@ final class ClaudeSession {
     private var pid: pid_t = 0
     private var readSource: DispatchSourceRead?
     private var repeatTimer: DispatchSourceTimer?
+    /// How many times the voice key has been held, to tell whether a new dictation has begun.
+    private var holds = 0
     private let ioQueue = DispatchQueue(label: "claudewhisper.pty", qos: .userInteractive)
 
     /// Plain text (escape sequences stripped) of recent terminal output, and when it last changed.
@@ -30,6 +32,27 @@ final class ClaudeSession {
         workspace = support.appendingPathComponent("workspace")
         outbox = support.appendingPathComponent("outbox.txt")
         try? FileManager.default.createDirectory(at: workspace, withIntermediateDirectories: true)
+    }
+
+    /// Names the workspace's git branch, which Claude Code gives to voice recognition as a hint (see
+    /// `Keywords.hintBranch`). The repository is only the few files git needs to see one, written
+    /// here because git itself may not be installed. True when the branch changed.
+    func setHintBranch(_ branch: String?) -> Bool {
+        let git = workspace.appendingPathComponent(".git"), head = git.appendingPathComponent("HEAD")
+        let current = try? String(contentsOf: head, encoding: .utf8)
+        if branch == nil && current == nil { return false }
+        let wanted = "ref: refs/heads/\(branch ?? "main")\n"
+        guard current != wanted else { return false }
+        do {
+            for directory in ["objects", "refs/heads"] {
+                try FileManager.default.createDirectory(at: git.appendingPathComponent(directory), withIntermediateDirectories: true)
+            }
+            try wanted.write(to: head, atomically: true, encoding: .utf8)
+            return true
+        } catch {
+            Log.write("could not set the recognition hints: \(error)")
+            return false
+        }
     }
 
     // MARK: Lifecycle
@@ -199,6 +222,7 @@ final class ClaudeSession {
     /// Starts holding the voice key: it is sent every 50 ms, like a physically held key.
     func startRepeats() {
         stopRepeats()
+        holds += 1
         let key = VoiceKey.bytes()
         let timer = DispatchSource.makeTimerSource(queue: ioQueue)
         timer.schedule(deadline: .now(), repeating: .milliseconds(50), leeway: .milliseconds(5))
@@ -214,36 +238,27 @@ final class ClaudeSession {
 
     /// Releases the voice key and waits for Claude to finish transcribing, then takes the
     /// prompt text out of Claude. Calls back on the main queue with the text ("" if none).
-    /// What Claude shows while it turns the recording into text.
-    static let busy = ["processing", "Transcribing"]
-
     func finish(completion: @escaping (String) -> Void) {
         stopRepeats()
         let mark = screen.count
         let started = Date()
-        var sawProcessing = false
 
         func poll() {
             let since = String(screen.suffix(max(0, screen.count - mark)))
-            let quiet = Date().timeIntervalSince(lastOutput)
-            let elapsed = Date().timeIntervalSince(started)
-            if since.contains("No speech detected") {
-                Log.write("no speech detected; screen: \(tail(400))")
-                return completion("")
+            guard TranscriptWait.isDone(since: since, lastChunk: lastChunk, quiet: Date().timeIntervalSince(lastOutput),
+                                        elapsed: Date().timeIntervalSince(started)) else {
+                return DispatchQueue.main.asyncAfter(deadline: .now() + 0.05, execute: poll)
             }
-            // "processing" until Claude Code 2.1.325, "Transcribing…" from 2.1.326 on.
-            if Self.busy.contains(where: since.contains) { sawProcessing = true }
-            let stillProcessing = Self.busy.contains(where: lastChunk.contains)
-            let done = (sawProcessing && !stillProcessing && quiet > 0.15)
-                || (!sawProcessing && elapsed > 2.5 && quiet > 0.6)
-                || elapsed > 20
-            if done {
+            let noSpeech = TranscriptWait.sawNoSpeech(since), sawBusy = TranscriptWait.sawBusy(since)
+            if noSpeech {
+                Log.write("no speech detected, or still shown from before; screen: \(tail(400))")
+            } else if !sawBusy {
                 // Without a status the wait falls back to 2.5 s: log what Claude showed instead, so
                 // a changed status line can be matched.
-                if !sawProcessing { Log.write("transcribed without a known status; screen since release: \(since.suffix(600).debugDescription)") }
-                return captureRetryingOnce(retry: sawProcessing, completion: completion)
+                Log.write("transcribed without a known status; screen since release: \(since.suffix(600).debugDescription)")
             }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05, execute: poll)
+            // The prompt is looked at in any case: text left in it would go out with the next dictation.
+            captureRetryingOnce(retry: sawBusy && !noSpeech, completion: completion)
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.1, execute: poll)
     }
@@ -259,12 +274,14 @@ final class ClaudeSession {
     }
 
     /// Drops whatever is being recorded: releases the key and cancels with Esc, then clears
-    /// anything that still lands in the prompt.
+    /// anything that still lands in the prompt, unless a new dictation is being written there by then.
     func cancel() {
         stopRepeats()
+        let holds = holds
         ioQueue.asyncAfter(deadline: .now() + 0.1) { [weak self] in self?.write("\u{1b}") }
         DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in
-            self?.capture { text in if !text.isEmpty { Log.write("discarded: \(text)") } }
+            guard let self, holds == self.holds else { return }
+            self.capture { text in if !text.isEmpty { Log.write("discarded: \(text)") } }
         }
     }
 

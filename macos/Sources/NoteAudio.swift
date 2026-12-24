@@ -1,39 +1,166 @@
 import AVFoundation
 import CoreAudio
 import Speech
+import os
 
-/// The microphone, as buffers on an audio thread.
+/// The default microphone, as buffers on an audio thread. When the Mac switches microphones
+/// (headphones connected mid-call, AirPods going into call mode) the audio engine stops by
+/// itself, so it is rebuilt on the new default input; a watchdog rebuilds it too if buffers stop
+/// arriving for any other reason. Otherwise the rest of the call would have no "me" side.
 final class MicCapture {
-    private let engine = AVAudioEngine()
+    private var engine = AVAudioEngine()
+    private var handler: AVAudioNodeTapBlock?
+    private var observer: NSObjectProtocol?
+    private var inputListener: AudioObjectPropertyListenerBlock?
+    private var watchdog: Timer?
+    private var restartWork: DispatchWorkItem?
+    /// When the last buffer arrived; written on the audio thread, read by the watchdog.
+    private let lastBuffer = OSAllocatedUnfairLock(initialState: Date())
     private var frames = 0
     private var lastReport = Date()
+    /// Called on the main queue after the microphone was rebuilt.
+    var onRestart: (() -> Void)?
+    /// Silence this long while running means the engine stopped without saying so.
+    static let stall: TimeInterval = 5
 
     func start(_ handler: @escaping (AVAudioPCMBuffer) -> Void) throws {
-        let input = engine.inputNode
-        let format = input.outputFormat(forBus: 0)
-        input.installTap(onBus: 0, bufferSize: 4096, format: format) { [weak self] buffer, _ in
+        self.handler = { [weak self] buffer, _ in
             self?.measure(buffer)
             handler(buffer)
         }
+        try startEngine()
+        watch()
+    }
+
+    private func startEngine() throws {
+        guard let handler else { return }
+        let format = try AudioTap.install(on: engine.inputNode, bufferSize: 4096, block: handler)
         engine.prepare()
-        try engine.start()
-        Log.write("note taker: microphone at \(Int(format.sampleRate)) Hz \(format.channelCount) ch")
+        do {
+            try engine.start()
+        } catch {
+            engine.inputNode.removeTap(onBus: 0)
+            throw error
+        }
+        lastBuffer.withLock { $0 = Date() }
+        Log.write("note taker: microphone \(AudioDevice.name(AudioDevice.defaultInput())) at \(Int(format.sampleRate)) Hz \(format.channelCount) ch")
+    }
+
+    private func stopEngine() {
+        engine.inputNode.removeTap(onBus: 0)
+        engine.stop()
     }
 
     /// Logs every 30 s that microphone audio arrives, next to the call audio's line.
     private func measure(_ buffer: AVAudioPCMBuffer) {
+        let now = Date()
+        lastBuffer.withLock { $0 = now }
         frames += Int(buffer.frameLength)
-        let seconds = Date().timeIntervalSince(lastReport)
+        let seconds = now.timeIntervalSince(lastReport)
         if seconds >= 30 {
             Log.write("note taker: microphone \(Int(Double(frames) / seconds)) frames/s")
             frames = 0
-            lastReport = Date()
+            lastReport = now
         }
     }
 
+    private func watch() {
+        observer = NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange, object: engine,
+                                                          queue: .main) { [weak self] _ in
+            self?.scheduleRestart("the microphone's setup changed")
+        }
+        var address = AudioDevice.address(kAudioHardwarePropertyDefaultInputDevice)
+        let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in self?.scheduleRestart("the default microphone changed") }
+        if AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &address, .main, block) == noErr {
+            inputListener = block
+        }
+        watchdog = Timer.scheduledTimer(withTimeInterval: Self.stall, repeats: true) { [weak self] _ in
+            guard let self, self.restartWork == nil else { return }
+            let quiet = Date().timeIntervalSince(self.lastBuffer.withLock { $0 })
+            if quiet >= Self.stall { self.restart(because: "no microphone audio for \(Int(quiet)) s") }
+        }
+    }
+
+    private func unwatch() {
+        if let observer { NotificationCenter.default.removeObserver(observer) }
+        observer = nil
+        if let inputListener {
+            var address = AudioDevice.address(kAudioHardwarePropertyDefaultInputDevice)
+            AudioObjectRemovePropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &address, .main, inputListener)
+        }
+        inputListener = nil
+        watchdog?.invalidate()
+        watchdog = nil
+    }
+
+    /// Coalesced: a device switch fires several of these at once.
+    private func scheduleRestart(_ reason: String) {
+        restartWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in self?.restart(because: reason) }
+        restartWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5, execute: work)
+    }
+
+    /// A fresh engine, which picks up the current default input and its format.
+    private func restart(because reason: String) {
+        restartWork = nil
+        guard handler != nil else { return }
+        Log.write("note taker: \(reason), restarting the microphone")
+        unwatch()
+        stopEngine()
+        engine = AVAudioEngine()
+        do {
+            try startEngine()
+        } catch {
+            // The new device may not be ready yet; the watchdog tries again.
+            Log.write("note taker: could not restart the microphone: \(error)")
+        }
+        watch()
+        onRestart?()
+    }
+
     func stop() {
-        engine.inputNode.removeTap(onBus: 0)
-        engine.stop()
+        restartWork?.cancel()
+        restartWork = nil
+        handler = nil
+        unwatch()
+        stopEngine()
+    }
+}
+
+/// Core Audio lookups shared by the microphone and the call audio.
+enum AudioDevice {
+    static func address(_ selector: AudioObjectPropertySelector) -> AudioObjectPropertyAddress {
+        AudioObjectPropertyAddress(mSelector: selector, mScope: kAudioObjectPropertyScopeGlobal,
+                                   mElement: kAudioObjectPropertyElementMain)
+    }
+
+    static func defaultInput() -> AudioDeviceID {
+        var address = address(kAudioHardwarePropertyDefaultInputDevice)
+        var device = AudioDeviceID(kAudioObjectUnknown)
+        var size = UInt32(MemoryLayout<AudioDeviceID>.size)
+        AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &address, 0, nil, &size, &device)
+        return device
+    }
+
+    static func name(_ device: AudioDeviceID) -> String {
+        var address = address(kAudioObjectPropertyName)
+        var name: Unmanaged<CFString>?
+        var size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+        guard AudioObjectGetPropertyData(device, &address, 0, nil, &size, &name) == noErr, let name else { return "unknown device" }
+        return name.takeRetainedValue() as String
+    }
+}
+
+extension AVAudioPCMBuffer {
+    /// Turns the samples to silence, keeping the length.
+    func silence() {
+        let bytes = Int(frameLength) * Int(format.streamDescription.pointee.mBytesPerFrame)
+        let buffers = UnsafeMutableAudioBufferListPointer(mutableAudioBufferList)
+        for buffer in buffers {
+            guard let data = buffer.mData else { continue }
+            memset(data, 0, min(bytes, Int(buffer.mDataByteSize)))
+        }
     }
 }
 
@@ -216,8 +343,7 @@ final class SystemAudioCapture {
     }
 
     private static func address(_ selector: AudioObjectPropertySelector) -> AudioObjectPropertyAddress {
-        AudioObjectPropertyAddress(mSelector: selector, mScope: kAudioObjectPropertyScopeGlobal,
-                                   mElement: kAudioObjectPropertyElementMain)
+        AudioDevice.address(selector)
     }
 
     /// Core Audio's object for a process, which exists once the process has used audio.
@@ -247,13 +373,7 @@ final class SystemAudioCapture {
         return rate
     }
 
-    private static func deviceName(_ device: AudioDeviceID) -> String {
-        var address = address(kAudioObjectPropertyName)
-        var name: Unmanaged<CFString>?
-        var size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
-        guard AudioObjectGetPropertyData(device, &address, 0, nil, &size, &name) == noErr, let name else { return "unknown device" }
-        return name.takeRetainedValue() as String
-    }
+    private static func deviceName(_ device: AudioDeviceID) -> String { AudioDevice.name(device) }
 
     private static func defaultOutputUID() throws -> String {
         var address = address(kAudioHardwarePropertyDefaultOutputDevice)

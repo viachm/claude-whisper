@@ -13,9 +13,11 @@ let package = Package(
     targets: [
         .executableTarget(
             name: "ClaudeWhisper",
-            dependencies: [.product(name: "FluidAudio", package: "FluidAudio")],
+            dependencies: ["ObjCException", .product(name: "FluidAudio", package: "FluidAudio")],
             path: "Sources",
             swiftSettings: [.swiftLanguageMode(.v5)]
         ),
+        // Turns Objective-C exceptions (which Swift cannot catch) into thrown errors.
+        .target(name: "ObjCException", path: "ObjC"),
     ]
 )

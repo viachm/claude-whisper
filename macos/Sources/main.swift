@@ -9,6 +9,7 @@ import UserNotifications
 final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let prefs = Preferences.shared
     private let history = History()
+    private let keywords = KeywordStore.shared
     private let session = ClaudeSession()
     private lazy var refiner = Refiner(directory: session.workspace)
     private let hotkey = Hotkey()
@@ -40,10 +41,19 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var subscriptions = Set<AnyCancellable>()
     /// "Record this call?": when a call app took the microphone, and what takes the notice away.
     private var callStart = CallStartDetector()
-    private var callStartHide: DispatchWorkItem?
+    /// Whether "Record this call?" is up: it stays until it is closed, recording starts, or the
+    /// call app lets go of the microphone (the call ended).
+    private var callStartShown = false
 
     private enum Phase { case idle, waitingForMic, listening, transcribing }
-    private var phase = Phase.idle
+    private var phase = Phase.idle {
+        didSet {
+            // Note Taker leaves the microphone out while you dictate to Claude.
+            let dictating = phase == .waitingForMic || phase == .listening
+            let was = oldValue == .waitingForMic || oldValue == .listening
+            if dictating, !was { Dictation.began() } else if was, !dictating { Dictation.ended() }
+        }
+    }
     private var pressID = 0
     /// Locked before Claude was listening: the capsule shows the lock once it is.
     private var locked = false
@@ -88,6 +98,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         armHotkey()
         watchPreferences()
         session.onStateChange = { [weak self] state in self?.sessionChanged(state) }
+        _ = session.setHintBranch(Keywords.hintBranch(keywords.keywords))
         session.start()
         prepareRefiner()
         updater.onChange = { [weak self] in self?.refreshUpdateItem() }
@@ -173,7 +184,8 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         NSApp.mainMenu = mainMenu()
     }
 
-    /// Built each time it opens: the latest dictations, a click copies one.
+    /// Built each time it opens: the latest dictations, each with its time in grey below; a click
+    /// pastes one at the cursor.
     func menuNeedsUpdate(_ menu: NSMenu) {
         if menu === statusItem.menu { return MainActor.assumeIsolated { refreshNoteTakerItem() } }
         if menu === notesMenu { return buildNotesMenu() }
@@ -182,16 +194,23 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if history.entries.isEmpty {
             menu.addItem(withTitle: "No dictations yet", action: nil, keyEquivalent: "").isEnabled = false
         }
-        let time = DateFormatter()
         for entry in history.entries.prefix(10) {
-            time.dateFormat = Calendar.current.isDateInToday(entry.date) ? "HH:mm" : "d MMM HH:mm"
             let line = entry.text.replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
             let snippet = line.count > 60 ? line.prefix(60) + "…" : line
-            let item = menu.addItem(withTitle: "\(time.string(from: entry.date))  \(snippet)",
-                                    action: #selector(copyHistoryEntry(_:)), keyEquivalent: "")
+            let item = menu.addItem(withTitle: snippet, action: #selector(pasteHistoryEntry(_:)), keyEquivalent: "")
+            item.attributedTitle = Self.menuTitle(snippet, detail: Self.menuDate(entry.date))
             item.target = self
             item.representedObject = entry.text
-            item.toolTip = entry.text
+            let text = entry.text, id = entry.id
+            let view = DeletableMenuItemView(title: String(snippet), detail: Self.menuDate(entry.date),
+                                             deleteHelp: "Delete from History", open: { [weak self] in
+                self?.paste(fromHistory: text)
+            }, delete: { [weak self] in
+                self?.history.remove(id)
+                Log.write("dictation deleted from History")
+            })
+            view.toolTip = text
+            item.view = view
         }
         menu.addItem(.separator())
         menu.addItem(withTitle: "Show All \(history.entries.count)…", action: #selector(showHistory), keyEquivalent: "").target = self
@@ -200,10 +219,40 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         clear.isEnabled = !history.entries.isEmpty
     }
 
-    @objc private func copyHistoryEntry(_ item: NSMenuItem) {
+    /// "Today, 12:03", "24 Nov, 14:05", or with the year when it isn't this one.
+    private static func menuDate(_ date: Date) -> String {
+        let calendar = Calendar.current
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = calendar.isDateInToday(date) ? "'Today', HH:mm"
+            : calendar.isDate(date, equalTo: Date(), toGranularity: .year) ? "d MMM, HH:mm" : "d MMM yyyy, HH:mm"
+        return f.string(from: date)
+    }
+
+    /// A History or Notes item: the text, and below it in grey when it was (and for a note, how
+    /// long), a point larger than a menu item's own subtitle so it reads easily.
+    private static func menuTitle(_ title: String, detail: String) -> NSAttributedString {
+        let text = NSMutableAttributedString(string: title, attributes: [.font: NSFont.menuFont(ofSize: 0)])
+        text.append(NSAttributedString(string: "\n" + detail, attributes: [
+            .font: NSFont.menuFont(ofSize: NSFont.smallSystemFontSize + 1),
+            .foregroundColor: NSColor.secondaryLabelColor,
+        ]))
+        return text
+    }
+
+    /// Pastes the dictation where the cursor is, in the app that had focus before the menu opened
+    /// (a menu bar menu doesn't take it away), and puts the clipboard back as it was.
+    @objc private func pasteHistoryEntry(_ item: NSMenuItem) {
         guard let text = item.representedObject as? String else { return }
-        copyToClipboard(text)
-        show(.message("Copied to clipboard"))
+        paste(fromHistory: text)
+    }
+
+    private func paste(fromHistory text: String) {
+        // Let the menu finish closing first, so the keystroke reaches that app.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
+            Paster.deliver(text, as: .paste, restoreClipboard: true)
+        }
+        Log.write("pasting \(text.count) characters from History")
     }
 
     @objc private func showHistory() { settings.show(tab: .history) }
@@ -278,19 +327,15 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
            let name = CallStartDetector.name(of: app) {
             Log.write("note taker: a call seems to have started in \(name) (\(app))")
             CallStartNotice.show(app: name)
-            callStartHide?.cancel()
-            let hide = DispatchWorkItem { [weak self] in self?.hideCallStart() }
-            callStartHide = hide
-            DispatchQueue.main.asyncAfter(deadline: .now() + CallStartNotice.shown, execute: hide)
-        } else if callStartHide != nil, recording || !callStart.askedAppHolds {
+            callStartShown = true
+        } else if callStartShown, recording || !callStart.askedAppHolds {
             // Recording started some other way, or the call app let go of the microphone.
             hideCallStart()
         }
     }
 
     private func hideCallStart() {
-        callStartHide?.cancel()
-        callStartHide = nil
+        callStartShown = false
         CallStartNotice.hide()
     }
 
@@ -299,25 +344,53 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         noteWindow.show()
     }
 
-    /// The latest notes; a click opens one in the Note Taker window.
+    /// The latest notes, each its title with the time and length of the call in grey below; a
+    /// click opens one in the Note Taker window.
     private func buildNotesMenu() {
         notesMenu.removeAllItems()
         noteStore.reload()
         if noteStore.notes.isEmpty {
             notesMenu.addItem(withTitle: "No notes yet", action: nil, keyEquivalent: "").isEnabled = false
         }
-        let time = DateFormatter()
         for note in noteStore.notes.prefix(15) {
-            time.dateFormat = Calendar.current.isDateInToday(note.started) ? "HH:mm" : "d MMM HH:mm"
-            var title = time.string(from: note.started)
-            if let duration = note.duration { title += " · \(max(1, Int(duration / 60))) min" }
-            if let name = note.displayTitle ?? (note.snippet.isEmpty ? nil : note.snippet) { title += "  \(name)" }
-            let item = notesMenu.addItem(withTitle: title, action: #selector(openNote(_:)), keyEquivalent: "")
+            var when = Self.menuDate(note.started)
+            if let duration = note.duration { when += " · \(max(1, Int(duration / 60))) min" }
+            let name = note.displayTitle ?? (note.snippet.isEmpty ? "Untitled note" : note.snippet)
+            let item = notesMenu.addItem(withTitle: name, action: #selector(openNote(_:)), keyEquivalent: "")
+            item.attributedTitle = Self.menuTitle(name, detail: when)
             item.target = self
             item.representedObject = note.id
+            let id = note.id
+            item.view = DeletableMenuItemView(title: name, detail: when, deleteHelp: "Delete this note", open: { [weak self] in
+                // After the menu has closed, so an alert or the window comes up over everything.
+                DispatchQueue.main.async { MainActor.assumeIsolated { self?.openNote(id: id) } }
+            }, delete: isRecording(id) ? nil : { [weak self] in
+                MainActor.assumeIsolated { self?.deleteNote(id: id) }
+            })
         }
         notesMenu.addItem(.separator())
         notesMenu.addItem(withTitle: "All Notes…", action: #selector(showAllNotes), keyEquivalent: "").target = self
+    }
+
+    /// Whether `id` is the note recording now: it can't be deleted from the menu.
+    private func isRecording(_ id: UUID) -> Bool {
+        guard #available(macOS 26.0, *) else { return false }
+        return MainActor.assumeIsolated {
+            guard let taker = (noteWindowBox as? NoteTakerWindow)?.taker else { return false }
+            return taker.isRecording && taker.note?.id == id
+        }
+    }
+
+    /// The trash button in the Notes menu. The note shown in the window goes through the window
+    /// (which then shows nothing); any other is removed from the store.
+    @MainActor private func deleteNote(id: UUID) {
+        Log.write("note deleted from the menu")
+        if #available(macOS 26.0, *), let taker = (noteWindowBox as? NoteTakerWindow)?.taker, taker.note?.id == id {
+            guard !taker.isRecording else { return }
+            taker.deleteNote()
+        } else {
+            noteStore.delete(id)
+        }
     }
 
     @MainActor @objc private func openNote(_ item: NSMenuItem) {
@@ -535,9 +608,21 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         watch(prefs.$cleanup) { [weak self] in self?.prepareRefiner() }
         watch(prefs.$refineModel) { [weak self] in self?.prepareRefiner() }
         watch(prefs.$extraArguments) { [weak self] in self?.restartSession() }
+        // Settings changes them letter by letter, so wait until the typing stops.
+        keywords.$keywords.dropFirst().removeDuplicates().debounce(for: .seconds(2), scheduler: DispatchQueue.main)
+            .sink { [weak self] _ in self?.keywordsChanged() }.store(in: &subscriptions)
         watch(prefs.$showOverlay) { [weak self] in self?.overlay.hide() }
         // Show where the capsule will be from now on.
         watch(prefs.$capsulePosition) { [weak self] in self?.show(.message("Dictation shows here")) }
+    }
+
+    /// New hints need a new session; one that is dictating is left to finish first.
+    private func keywordsChanged() {
+        guard phase == .idle else {
+            return DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in self?.keywordsChanged() }
+        }
+        if session.setHintBranch(Keywords.hintBranch(keywords.keywords)) { restartSession() }
+        prepareRefiner()
     }
 
     /// @Published emits before the property is set, so the action runs on the next main-queue
@@ -559,7 +644,8 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         pressID += 1
         let id = pressID
         phase = .waitingForMic
-        locked = false
+        // Tap to start, tap to stop: hands-free from the start, so the capsule shows the lock.
+        locked = prefs.mode == .toggle
         improveToggled = false
         overlay.setImprove(prefs.showOverlay && improves)
         show(.waiting)
@@ -655,6 +741,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
             overlay.hide()
             return
         }
+        let text = keywords.fix(MixedUpWords.fix(text))
         guard improves else { return deliver(text) }
         // The capsule keeps showing "transcribing" while Claude cleans the text up.
         let app = NSWorkspace.shared.frontmostApplication?.localizedName
@@ -702,11 +789,12 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 guard let self else { return }
                 self.phase = .idle
                 guard !text.isEmpty else { return }
-                self.history.add(text)
+                self.history.add(self.keywords.fix(MixedUpWords.fix(text)))
                 Log.write("dictation dropped; kept \(text.count) characters in History")
             }
             return
         }
+        Log.write(deliberate ? "cancelled with the cancel key" : "cancelled before listening")
         session.cancel()
         phase = .idle
         if deliberate { Sound.play("stop") }
@@ -716,11 +804,13 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
 // Writing to a claude process that has just exited must fail with EPIPE, not kill the app.
 signal(SIGPIPE, SIG_IGN)
 // A plain `kill` (SIGTERM) quits through NSApp.terminate, so a note being recorded is saved first.
+// Not from the signal's own handler: that runs on the main queue, which then stays busy while
+// terminate waits, so the main-actor work that saves the note never runs and the app hangs.
 signal(SIGTERM, SIG_IGN)
 let terminationSignal = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
 terminationSignal.setEventHandler {
     Log.write("asked to quit (SIGTERM)")
-    NSApp.terminate(nil)
+    RunLoop.main.perform { NSApp.terminate(nil) }
 }
 terminationSignal.resume()
 Migration.fromShepit()
@@ -747,11 +837,26 @@ extension App: UNUserNotificationCenterDelegate {
             defer { done() }
             guard let self, #available(macOS 26.0, *) else { return }
             MainActor.assumeIsolated {
-                // "Record this call?": Start Recording starts a note; a click only opens Note Taker.
+                // "Record this call?": Start Recording starts a note in the background (the menu bar
+                // dot shows it records; Start Note Taker in the menu opens the window); a click on
+                // the notification itself only opens Note Taker.
                 if category == CallStartNotice.category {
                     self.hideCallStart()
-                    if action == CallStartNotice.startAction, !self.noteWindow.taker.isRecording { self.noteWindow.taker.start() }
-                    self.noteWindow.show()
+                    if action == CallStartNotice.startAction {
+                        if !self.noteWindow.taker.isRecording { self.noteWindow.taker.start() }
+                    } else {
+                        self.noteWindow.show()
+                    }
+                    return
+                }
+                // "Take screenshots of the call?"
+                if category == ScreenshotsNotice.category {
+                    switch action {
+                    case ScreenshotsNotice.allowAction: self.noteWindow.taker.allowScreenshots()
+                    case ScreenshotsNotice.turnOffAction: self.noteWindow.taker.turnOffScreenshots()
+                    case UNNotificationDefaultActionIdentifier: self.noteWindow.show()
+                    default: break
+                    }
                     return
                 }
                 guard category == CallEndNotice.category, let window = self.noteWindowBox as? NoteTakerWindow, window.taker.isRecording else { return }

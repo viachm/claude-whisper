@@ -27,11 +27,18 @@ The dictation key is **Right Command** on macOS and **Right Ctrl** on Windows; t
   fixes punctuation and restores the spelling of product names and technical terms, keeping your
   words and language. It runs a separate `claude -p` (Haiku by default), adds about a second and
   uses your Claude subscription; if Claude doesn't answer within 10 s, the text is pasted as transcribed.
+- **Keywords** (macOS: Settings › Keywords) are the names and terms you want spelled right. They go to
+  speech recognition as hints (the first 50 words), and to Claude with Improve. For one that still comes out wrong,
+  add what was written under **Heard as**: it is replaced in every dictation, on your Mac and without
+  Claude. Longer names (Kubernetes) are also put right when a word only sounds like them. `докусайн*` matches any ending. Drag rows by their handle to group them. The list is `keywords.json` in
+  `~/Library/Application Support/Claude Whisper`.
 - A small capsule near the bottom of the screen shows the state: bars while listening (🔒 when
   locked, ✨ when improving), a wave while transcribing. The start sound plays only once the
   microphone is really on.
-- Text is pasted followed by a space, and your clipboard is put back.
-- The menu bar / tray icon has **History** (the last 30 dictations; click one to copy it),
+- Text is pasted followed by a space, and your clipboard is put back. The text is marked as temporary, so
+  clipboard managers that respect the mark (Maccy, Clipy 1.4.2) keep it out of their history.
+- The menu bar / tray icon has **History** (the last 30 dictations; click one to paste it at
+  the cursor on macOS, or to copy it on Windows),
   **Settings…**, **Check for Updates…** and **Quit**, which also stops the hidden session.
 
 
@@ -89,7 +96,7 @@ dotnet publish windows/ClaudeWhisper.csproj -c Release -r win-x64
 # → windows/bin/Release/net8.0-windows/win-x64/publish/ClaudeWhisper.exe
 ```
 
-The Windows app is the first version: it has no Improve, no keyboard picture in Settings, no
+The Windows app is the first version: it has no Improve, no Keywords, no keyboard picture in Settings, no
 capsule position and no Faster start yet.
 
 ## Settings
@@ -127,6 +134,8 @@ capsule position and no Faster start yet.
 3. When you let go, Claude Code transcribes into its prompt. Claude Whisper presses Ctrl+G, and
    Claude Code hands the prompt to `$EDITOR`, a small script that writes the text out and empties
    the prompt. Nothing is sent to Claude as a message.
+   Claude Code gives recognition the project's git branch name as a hint, so on macOS the workspace
+   is an empty repository whose branch is named after your keywords.
 4. With Improve on (macOS), the text goes to a `claude -p` process with no tools, MCP servers or
    settings, started ahead of time so its start-up is hidden. Only the answer's `<text>` block is used.
 5. The text is pasted into the app you were in.

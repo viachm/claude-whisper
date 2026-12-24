@@ -115,10 +115,10 @@ enum Paster {
     static func deliver(_ text: String, as action: OutputAction, restoreClipboard: Bool) {
         let board = NSPasteboard.general
         let saved = restoreClipboard && action != .copy ? snapshot(board) : nil
-        board.clearContents()
-        board.setString(text, forType: .string)
+        put(text, on: board, temporary: saved != nil)
         guard action != .copy else { return }
 
+        Log.write("paste keystroke to \(target())")
         press(9, flags: .maskCommand) // V
         if action == .pasteAndReturn { DispatchQueue.main.asyncAfter(deadline: .now() + returnDelay, execute: pressReturn) }
         guard let saved else { return }
@@ -126,6 +126,33 @@ enum Paster {
             board.clearContents()
             if !saved.isEmpty { board.writeObjects(saved) }
         }
+    }
+
+    /// `temporary` text is there only for the paste, and is marked so that clipboard managers leave it
+    /// out of their history (nspasteboard.org): they look more often than it is taken off again.
+    static func put(_ text: String, on board: NSPasteboard, temporary: Bool) {
+        board.clearContents()
+        board.setString(text, forType: .string)
+        guard temporary else { return }
+        for marker in ["TransientType", "ConcealedType"] {
+            board.setData(Data(), forType: NSPasteboard.PasteboardType("org.nspasteboard.\(marker)"))
+        }
+    }
+
+    /// Where the keystroke goes, for the log: the frontmost app and, when it differs, the app with
+    /// keyboard focus (a menu still open, or the app switcher, can take the keystroke instead).
+    private static func target() -> String {
+        let front = NSWorkspace.shared.frontmostApplication
+        let frontName = front.map { "\($0.localizedName ?? "?") (\($0.bundleIdentifier ?? "?"))" } ?? "none"
+        var value: CFTypeRef?
+        var pid: pid_t = 0
+        guard AXUIElementCopyAttributeValue(AXUIElementCreateSystemWide(), kAXFocusedApplicationAttribute as CFString, &value) == .success,
+              let value, CFGetTypeID(value) == AXUIElementGetTypeID(),
+              AXUIElementGetPid(value as! AXUIElement, &pid) == .success
+        else { return "\(frontName), keyboard focus unknown" }
+        guard pid != front?.processIdentifier else { return frontName }
+        let focused = NSRunningApplication(processIdentifier: pid)
+        return "\(frontName), but keyboard focus in \(focused?.localizedName ?? "pid \(pid)") (\(focused?.bundleIdentifier ?? "?"))"
     }
 
     /// How long after the paste Return goes out, so the app has taken the text first.

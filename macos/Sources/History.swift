@@ -30,6 +30,11 @@ final class History: ObservableObject {
         save()
     }
 
+    func remove(_ id: UUID) {
+        entries.removeAll { $0.id == id }
+        save()
+    }
+
     func clear() {
         entries = []
         save()

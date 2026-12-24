@@ -5,13 +5,14 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 enum SettingsTab: Hashable, CaseIterable, Identifiable {
-    case general, history, notes, claude, permissions, about
+    case general, keywords, history, notes, claude, permissions, about
 
     var id: Self { self }
 
     var title: String {
         switch self {
         case .general: return "General"
+        case .keywords: return "Keywords"
         case .claude: return "Claude"
         case .permissions: return "Permissions"
         case .history: return "History"
@@ -23,6 +24,7 @@ enum SettingsTab: Hashable, CaseIterable, Identifiable {
     var icon: String {
         switch self {
         case .general: return "gearshape"
+        case .keywords: return "character.book.closed"
         case .claude: return "terminal"
         case .permissions: return "lock.shield"
         case .history: return "clock.arrow.circlepath"
@@ -35,6 +37,7 @@ enum SettingsTab: Hashable, CaseIterable, Identifiable {
     var tint: Color {
         switch self {
         case .general: return .gray
+        case .keywords: return .green
         case .claude: return .orange
         case .permissions: return .blue
         case .history: return .purple
@@ -197,6 +200,7 @@ private struct SettingsView: View {
         case .general: GeneralPane(prefs: prefs, state: state)
         case .claude: ClaudePane(prefs: prefs, state: state, actions: actions)
         case .permissions: PermissionsPane()
+        case .keywords: KeywordsPane(store: .shared)
         case .history: HistoryPane(history: history)
         case .notes: NotesPane(store: notes, state: state, open: actions.openNote)
         case .about: AboutPane(checkForUpdates: actions.checkForUpdates)
@@ -923,6 +927,104 @@ private struct PermissionsPane: View {
     }
 }
 
+// MARK: Keywords
+
+/// Names and terms dictation should get right, one row each with what recognition writes instead.
+private struct KeywordsPane: View {
+    @ObservedObject var store: KeywordStore
+    @State private var new = ""
+    @State private var duplicate = false
+
+    private var newWord: String { new.trimmingCharacters(in: .whitespaces) }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            VStack(alignment: .leading, spacing: 8) {
+                Text("""
+                    Names and terms you dictate. They go to speech recognition as hints, and to Claude when it \
+                    improves a dictation. When one still comes out wrong, add what was written under "Heard as": it is \
+                    replaced in every dictation, without Claude.
+                    """)
+                .foregroundStyle(.secondary)
+                HStack {
+                    TextField("New keyword", text: $new, prompt: Text("New keyword"))
+                        .labelsHidden()
+                        .textFieldStyle(.roundedBorder)
+                        .onSubmit(add)
+                        .onChange(of: new) { duplicate = false }
+                    Button("Add", action: add).disabled(newWord.isEmpty)
+                }
+                if duplicate { Text("\(newWord) is in the list already.").font(.caption).foregroundStyle(.red) }
+            }
+            .padding(.horizontal, 20)
+            .padding(.vertical, 12)
+            Divider()
+            if store.keywords.isEmpty {
+                Text("No keywords yet.").foregroundStyle(.secondary).frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                HStack(spacing: 8) {
+                    Color.clear.frame(width: 16, height: 1)
+                    Text("Keyword").frame(width: 150, alignment: .leading)
+                    Text("Heard as (separate with commas)")
+                }
+                .font(.caption).foregroundStyle(.secondary)
+                .padding(.horizontal, 20)
+                .padding(.top, 10)
+                List {
+                    ForEach(store.keywords) { keyword in
+                        row(keyword)
+                            .listRowSeparator(.hidden)
+                            .listRowInsets(EdgeInsets(top: 3, leading: 12, bottom: 3, trailing: 12))
+                    }
+                    .onMove { store.keywords.move(fromOffsets: $0, toOffset: $1) }
+                }
+                .listStyle(.plain)
+                .scrollContentBackground(.hidden)
+            }
+            Divider()
+            Text("End a word with * to match any ending: докусайн* also replaces докусайном. Drag rows to group them; only the first \(Keywords.hintLimit) words are used as hints.")
+                .font(.caption).foregroundStyle(.secondary)
+                .padding(12)
+        }
+    }
+
+    private func row(_ keyword: Keyword) -> some View {
+        HStack(spacing: 8) {
+            // The text fields take the mouse for selecting text, so a row is dragged by this.
+            Image(systemName: "line.3.horizontal")
+                .foregroundStyle(.tertiary)
+                .frame(width: 16, height: 22)
+                .contentShape(Rectangle())
+                .help("Drag to move \(keyword.word)")
+            TextField("Keyword", text: binding(keyword, \.word)).frame(width: 150)
+            TextField("Heard as", text: binding(keyword, \.heardAs), prompt: Text("nothing yet"))
+            Button {
+                store.keywords.removeAll { $0.id == keyword.id }
+            } label: {
+                Image(systemName: "trash")
+            }
+            .buttonStyle(.borderless)
+            .help("Delete \(keyword.word)")
+        }
+        .labelsHidden()
+        .textFieldStyle(.roundedBorder)
+    }
+
+    /// By id, not by index: a row being edited may be gone or have moved.
+    private func binding(_ keyword: Keyword, _ field: WritableKeyPath<Keyword, String>) -> Binding<String> {
+        Binding(get: { (store.keywords.first { $0.id == keyword.id } ?? keyword)[keyPath: field] },
+                set: { value in
+                    guard let index = store.keywords.firstIndex(where: { $0.id == keyword.id }) else { return }
+                    store.keywords[index][keyPath: field] = value
+                })
+    }
+
+    private func add() {
+        guard !newWord.isEmpty else { return }
+        if store.add(newWord) { new = "" } else { duplicate = true }
+    }
+}
+
 // MARK: History
 
 private struct HistoryPane: View {
@@ -966,6 +1068,50 @@ private struct HistoryPane: View {
 
 // MARK: Notes
 
+/// Settings › Notes › Calendar: connects the Mac's calendars, so a note is named after its
+/// meeting and lists who was invited.
+private struct CalendarSection: View {
+    @AppStorage(MeetingCalendar.key) private var useCalendar = true
+    @State private var access = MeetingCalendar.access
+    private let timer = Timer.publish(every: 2, on: .main, in: .common).autoconnect()
+
+    var body: some View {
+        Section {
+            HStack(alignment: .firstTextBaseline) {
+                Image(systemName: access == .granted ? "checkmark.circle.fill" : "calendar")
+                    .foregroundStyle(access == .granted ? .green : .secondary)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(access == .granted ? "Calendar connected" : "Calendar")
+                    Text(detail).font(.caption).foregroundStyle(.secondary)
+                }
+                Spacer()
+                switch access {
+                case .notAsked: Button("Connect…") { MeetingCalendar.connect { _ in access = MeetingCalendar.access } }
+                case .denied: Button("Open Settings") { MeetingCalendar.openSettings() }
+                case .granted: EmptyView()
+                }
+            }
+            if access == .granted {
+                Toggle("Name notes after calendar meetings", isOn: $useCalendar)
+            }
+        } header: {
+            SectionTitle("Calendar")
+        } footer: {
+            Text("Reads the calendars in the Calendar app: add a Google account in System Settings › Internet Accounts, with Calendars on, and its meetings show up too. The meeting's title and people go to Claude with the transcript, to spell names and tell who is talking.")
+                .foregroundStyle(.secondary)
+        }
+        .onReceive(timer) { _ in access = MeetingCalendar.access }
+    }
+
+    private var detail: String {
+        switch access {
+        case .notAsked: return "Name each note after the meeting it records, and see who was invited."
+        case .denied: return "Calendar access is off. Turn on Claude Whisper in Privacy & Security › Calendars."
+        case .granted: return "A note takes the title of the meeting going on when it starts."
+        }
+    }
+}
+
 private struct NotesPane: View {
     @ObservedObject var store: NoteStore
     @ObservedObject var state: SettingsState
@@ -1000,6 +1146,7 @@ private struct NotesPane: View {
                 if supported {
                     NoteTakerSettings(locale: $locale, language: $language, model: $model, keepAudio: $keepAudio, improve: $improve,
                                       retention: $retention, locales: locales)
+                    CalendarSection()
                 } else {
                     Section { Text("Note Taker needs macOS 26 or later.").foregroundStyle(.secondary) }
                 }
@@ -1087,6 +1234,8 @@ private struct NoteTakerSettings: View {
     @Binding var improve: Bool
     @Binding var retention: NoteRetention
     @AppStorage(CallStartDetector.key) private var suggestStart = true
+    @AppStorage("noteTakerScreenshots") private var screenshots = true
+    @State private var screenAccess = ScreenshotAccess.granted
     let locales: [String]
 
     var body: some View {
@@ -1114,6 +1263,20 @@ private struct NoteTakerSettings: View {
             }
             Toggle("Suggest recording when a call starts", isOn: $suggestStart)
             Toggle("Keep the call audio", isOn: $keepAudio)
+            Toggle("Take screenshots during calls", isOn: $screenshots)
+            if screenshots && !screenAccess {
+                HStack {
+                    Text("Screenshots need the Screen Recording permission.").foregroundStyle(.secondary)
+                    Spacer()
+                    Button("Allow…") { ScreenshotAccess.request() }
+                }
+                .task {
+                    while !Task.isCancelled && !screenAccess {
+                        try? await Task.sleep(for: .seconds(2))
+                        screenAccess = ScreenshotAccess.granted
+                    }
+                }
+            }
             Picker("Delete notes older than", selection: $retention) {
                 ForEach(NoteRetention.allCases) { Text($0.title).tag($0) }
             }
@@ -1125,7 +1288,9 @@ private struct NoteTakerSettings: View {
                 call as “Them”. When Teams, Zoom, Slack, FaceTime or a browser takes the microphone, it offers to \
                 start. Automatic recognises the language as you speak; choosing one keeps the transcript \
                 to its alphabet, which works better (you can switch it on a note while it records). With the audio \
-                kept you can play the call back in the note (about 30 MB an hour).
+                kept you can play the call back in the note (about 30 MB an hour). Screenshots keep what the \
+                call’s screen shows whenever it changes (a new slide, what you share), not the faces; they stay on \
+                this Mac.
                 """)
             .foregroundStyle(.secondary)
         }

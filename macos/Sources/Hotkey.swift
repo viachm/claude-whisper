@@ -8,10 +8,11 @@ import Carbon.HIToolbox
 /// key, so the keystroke is consumed instead of also reaching the focused app. The cancel key
 /// cancels in every mode.
 ///
-/// In hold mode a modifier trigger has a lock key (Right Option, or Right Command when Right
-/// Option is the trigger): pressed while holding, it keeps the dictation listening after the
-/// trigger is let go, until the trigger is tapped again. A double-tap of the trigger locks it
-/// on straight away.
+/// A modifier trigger has a lock key (Right Option, or Right Command when Right Option is the
+/// trigger): pressed while holding, it keeps the dictation listening after the trigger is let go,
+/// until the trigger is tapped again. In hold mode a double-tap of the trigger locks it on straight
+/// away; in tap mode every dictation is locked. Once locked, the lock key tapped is a second
+/// improve key, in either mode.
 final class Hotkey {
     struct Config: Equatable {
         var trigger: TriggerKey
@@ -192,7 +193,7 @@ final class Hotkey {
     /// can't be one of them.
     static func keysInUse(trigger: TriggerKey, mode: HotkeyMode) -> [Int64: String] {
         var keys: [Int64: String] = [:]
-        if mode == .hold, let partner = partnerKey(trigger) { keys[partner.keyCode] = "locks dictation" }
+        if let partner = partnerKey(trigger) { keys[partner.keyCode] = "locks dictation" }
         if let key = modifierKey(trigger) { keys[key.keyCode] = "starts dictation" }
         return keys
     }
@@ -234,7 +235,7 @@ final class Hotkey {
             }
             improveTap.otherKey()
             guard let key = Self.modifierKey(config.trigger) else { return }
-            let partner = config.mode == .hold ? Self.partnerKey(config.trigger) : nil
+            let partner = Self.partnerKey(config.trigger)
             if let partner, code == partner.keyCode {
                 let down = flags.rawValue & partner.deviceMask != 0
                 if down && !partnerDown {

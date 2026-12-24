@@ -257,17 +257,21 @@ private final class LevelMeter {
         guard engine == nil else { return }
         let engine = AVAudioEngine()
         let input = engine.inputNode
-        let format = input.outputFormat(forBus: 0)
-        guard format.channelCount > 0 else { return }
-        input.installTap(onBus: 0, bufferSize: 1024, format: format) { [weak self] buffer, _ in
-            guard let samples = buffer.floatChannelData?[0] else { return }
-            let n = Int(buffer.frameLength)
-            var sum: Float = 0
-            for i in 0..<n { sum += samples[i] * samples[i] }
-            let rms = sqrt(sum / Float(max(n, 1)))
-            let db = 20 * log10(max(rms, 1e-6))
-            let level = CGFloat(max(0, min(1, (db + 50) / 40))) // -50 dB … -10 dB
-            DispatchQueue.main.async { self?.onLevel?(level) }
+        do {
+            try AudioTap.install(on: input, bufferSize: 1024) { [weak self] buffer, _ in
+                guard let samples = buffer.floatChannelData?[0] else { return }
+                let n = Int(buffer.frameLength)
+                var sum: Float = 0
+                for i in 0..<n { sum += samples[i] * samples[i] }
+                let rms = sqrt(sum / Float(max(n, 1)))
+                let db = 20 * log10(max(rms, 1e-6))
+                let level = CGFloat(max(0, min(1, (db + 50) / 40))) // -50 dB … -10 dB
+                DispatchQueue.main.async { self?.onLevel?(level) }
+            }
+        } catch {
+            // The bars stay flat this time; Claude Code records on its own regardless.
+            Log.write("level meter: \(error.localizedDescription)")
+            return
         }
         do {
             try engine.start()

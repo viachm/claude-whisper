@@ -18,22 +18,25 @@ final class Refiner {
     private var spareModel: RefineModel?
     /// The dictation language the waiting process's prompt was written for.
     private var spareLanguage: String?
+    /// The keywords in that prompt.
+    private var spareKeywords: [String] = []
     private let directory: URL
 
     init(directory: URL) {
         self.directory = directory
     }
 
-    /// Starts a waiting process for `model` and the current dictation language unless one is
-    /// already there.
+    /// Starts a waiting process for `model`, the current dictation language and keywords unless one
+    /// is already there.
     func prepare(model: RefineModel) {
-        let language = Preferences.shared.language
-        if let spare, spare.process.isRunning, spareModel == model, spareLanguage == language { return }
+        let language = Preferences.shared.language, keywords = KeywordStore.shared.words
+        if let spare, spare.process.isRunning, spareModel == model, spareLanguage == language, spareKeywords == keywords { return }
         reset()
-        spare = spawn(model: model, language: language)
+        spare = spawn(model: model, language: language, keywords: keywords)
         if spare != nil {
             spareModel = model
             spareLanguage = language
+            spareKeywords = keywords
         }
     }
 
@@ -95,10 +98,10 @@ final class Refiner {
         if keepWarm { DispatchQueue.main.async { [weak self] in self?.prepare(model: model) } }
     }
 
-    private func spawn(model: RefineModel, language: String) -> Worker? {
+    private func spawn(model: RefineModel, language: String, keywords: [String]) -> Worker? {
         let worker = Worker()
         worker.process.executableURL = URL(fileURLWithPath: Preferences.shared.resolvedClaudePath)
-        worker.process.arguments = RefinerProtocol.arguments(model: model, language: language)
+        worker.process.arguments = RefinerProtocol.arguments(model: model, language: language, keywords: keywords)
         worker.process.currentDirectoryURL = directory
         var env = ProcessInfo.processInfo.environment.filter { !$0.key.hasPrefix("CLAUDE") }
         if env["LANG"] == nil { env["LANG"] = "en_US.UTF-8" }

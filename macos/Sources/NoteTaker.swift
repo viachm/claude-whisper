@@ -51,6 +51,35 @@ final class NoteTaker: ObservableObject {
     private var system: SystemAudioCapture?
     private var writers: [AudioTrackWriter] = []
 
+    /// What the note window's screenshot chip says.
+    enum ShotChip: Equatable {
+        /// Screenshots are off in Settings, or nothing records.
+        case off
+        /// The Screen Recording permission is missing: the chip asks for it.
+        case needsPermission
+        /// Nothing chosen (no app is on a call yet).
+        case none
+        /// The user chose not to take screenshots of this recording.
+        case declined
+        case capturing(String)
+        /// The window shows something other than the call (another browser tab), or is hidden.
+        /// (A screen is never paused this way.)
+        case paused(String)
+        case closed
+    }
+
+    static let screenshotsKey = "noteTakerScreenshots"
+    /// Whether a recording takes screenshots during calls; on unless turned off in Settings.
+    static var takesScreenshots: Bool { UserDefaults.standard.object(forKey: screenshotsKey) as? Bool ?? true }
+    @Published private(set) var shotChip = ShotChip.off
+    /// The screens, then the windows, that can be chosen, refreshed while recording.
+    @Published private(set) var shotWindows: [ShotWindow] = []
+    private var shooter: NoteScreenshots?
+    private var shotWindow: ShotWindow?
+    private var shotsDeclined = false
+    /// The screen was a guess (the one with the pointer): the call's screen replaces it once found.
+    private var shotGuessed = false
+
     static let keepAudioKey = "noteTakerKeepAudio"
     /// Whether notes keep their audio, so it can be listened to; on unless turned off in Settings.
     static var keepsAudio: Bool { UserDefaults.standard.object(forKey: keepAudioKey) as? Bool ?? true }
@@ -61,8 +90,9 @@ final class NoteTaker: ObservableObject {
     /// applies: the transcriber's times count audio only, so the offset is the time from the
     /// note's start to the first buffer, and grows by each pause.
     private var offsets: [Speaker: [(from: Double, offset: Double)]] = [:]
-    /// Settles the language of a note recorded in Automatic from its first lines.
-    private var detector: LanguageDetector?
+    /// Settles the language of a note recorded in Automatic, each side from its own lines: you
+    /// may speak one language on the call and another to Claude or to someone in the room.
+    private var detectors: [Speaker: LanguageDetector] = [:]
     private var run = 0
 
     /// Apple's recogniser's language, chosen in Settings on Macs without Parakeet (Intel).
@@ -104,10 +134,13 @@ final class NoteTaker: ObservableObject {
 
     // MARK: Recording
 
-    /// Starts a new note.
+    /// Starts a new note, named after the calendar meeting going on (or about to start).
     func start() {
         guard !isRecording else { return }
-        record(Note(started: Date(), locale: Self.language))
+        var note = Note(started: Date(), locale: Self.language)
+        note.meeting = MeetingCalendar.meeting(from: note.started, to: note.started)
+        if let meeting = note.meeting { Log.write("note taker: meeting found, \(meeting.attendees.count) invited") }
+        record(note)
     }
 
     /// Records more into the note shown (a new one if there is none); the time since it stopped
@@ -151,13 +184,14 @@ final class NoteTaker: ObservableObject {
         self.note = note
         clearPending()
         offsets = [:]
-        detector = locale == NoteLanguage.automatic && Self.needsParakeet(locale) ? LanguageDetector() : nil
+        detectors = locale == NoteLanguage.automatic && Self.needsParakeet(locale) ? Self.bothSides : [:]
         status = nil
         isRecording = true
         isPaused = false
         pausedAt = nil
         Log.write("note taker: \(note.segments.isEmpty ? "started" : "continued") (\(locale))")
         watchCallEnd()
+        beginShots()
         Task {
             do {
                 try await begin(run: run, language: locale)
@@ -229,11 +263,14 @@ final class NoteTaker: ObservableObject {
         let micStream = streams[.me]
         let micWriter = writer(.me)
         try mic.start { buffer in
+            // Dictating to Claude: not said to the call.
+            if Dictation.isActive { buffer.silence() }
             micStream?.append(buffer)
             micWriter?.append(buffer)
         }
         self.mic = mic
         mark(.me)
+        mic.onRestart = { mark(.me) }
         if let micWriter { writers.append(micWriter); saved.append(.me) }
 
         let system = SystemAudioCapture()
@@ -274,6 +311,8 @@ final class NoteTaker: ObservableObject {
         isPaused = true
         pausedAt = Date()
         stopCapture()
+        shooter?.pause()
+        if case .capturing(let label) = shotChip { shotChip = .paused(label) }
         Log.write("note taker: paused")
         let streams = Array(self.streams.values)
         Task { for stream in streams { await stream.finalizeSoFar() } }
@@ -285,6 +324,8 @@ final class NoteTaker: ObservableObject {
         isPaused = false
         callEnd.resumed(now: Date())
         Log.write("note taker: resumed")
+        shooter?.resume()
+        if case .paused(let label) = shotChip { shotChip = .capturing(label) }
         do {
             try startCapture()
         } catch {
@@ -324,10 +365,10 @@ final class NoteTaker: ObservableObject {
             guard !text.isEmpty else { return }
             note?.segments.append(segment)
             save()
-            if let code = detector?.add(text) {
-                detector = nil
-                Log.write("note taker: the call is in \(code)")
-                switchLanguage(code)
+            if let code = detectors[speaker]?.add(text) {
+                detectors[speaker] = nil
+                Log.write("note taker: \(speaker.label) speak \(code)")
+                keepLanguage(code, for: speaker)
             }
         } else {
             heard[speaker] = segment
@@ -359,6 +400,7 @@ final class NoteTaker: ObservableObject {
                     Log.write("note taker: recording from the microphone: \(apps.isEmpty ? "no other app" : apps.sorted().joined(separator: ", "))")
                     self.micApps = apps
                 }
+                self.shotsTick()
                 if let reason = self.callEnd.check(callAppRecording: apps.map { !$0.isEmpty }, now: Date()) {
                     Log.write("note taker: the call seems over (\(reason))")
                     self.callEndReason = reason
@@ -393,6 +435,7 @@ final class NoteTaker: ObservableObject {
         guard isRecording else { return }
         Log.write("note taker: stopping")
         endCallWatch()
+        endShots()
         closePause()
         isRecording = false
         isPaused = false
@@ -407,6 +450,12 @@ final class NoteTaker: ObservableObject {
             guard run == self.run, note != nil else { return }
             keepPending()
             self.note?.ended = Date()
+            // Started well before the meeting: now that the call is over, it may match one.
+            if let note = self.note, note.meeting == nil, let ended = note.ended,
+               let meeting = MeetingCalendar.meeting(from: note.started, to: ended) {
+                self.note?.meeting = meeting
+                Log.write("note taker: meeting found after the call, \(meeting.attendees.count) invited")
+            }
             save()
             guard let note else { return }
             Log.write("note taker: stopped, \(note.segments.count) lines")
@@ -422,6 +471,7 @@ final class NoteTaker: ObservableObject {
         guard isRecording else { return done() }
         Log.write("note taker: stopping for quit")
         endCallWatch()
+        endShots()
         closePause()
         isRecording = false
         isPaused = false
@@ -454,9 +504,22 @@ final class NoteTaker: ObservableObject {
     func setLanguage(_ code: String) {
         UserDefaults.standard.set(code, forKey: NoteLanguage.key)
         // Chosen by hand: Automatic guesses again, a language is kept.
-        detector = code == NoteLanguage.automatic ? LanguageDetector() : nil
+        detectors = code == NoteLanguage.automatic ? Self.bothSides : [:]
         switchLanguage(code)
         Log.write("note taker: language \(code)")
+    }
+
+    private static var bothSides: [Speaker: LanguageDetector] { [.me: LanguageDetector(), .them: LanguageDetector()] }
+
+    /// Keeps one side of the call to the language it was heard speaking. The note takes the
+    /// others' language (the call's), or yours until theirs is known.
+    private func keepLanguage(_ code: String, for speaker: Speaker) {
+        guard isRecording, let note, Self.needsParakeet(note.locale), Self.needsParakeet(code) else { return }
+        (streams[speaker] as? ParakeetStream)?.setLanguage(NoteLanguage.hint(code))
+        if speaker == .them || detectors[.them] != nil {
+            self.note?.locale = code
+            save()
+        }
     }
 
     /// Keeps the note recording to a language from now on (Settings stay as they are).
@@ -496,13 +559,33 @@ final class NoteTaker: ObservableObject {
         }
     }
 
+    /// Whether the note shown still lacks Claude's work after the call (see Note.needsProcessing),
+    /// and none is running.
+    var needsProcessing: Bool {
+        guard let note, !isRecording, !isImproving, !isSummarizing else { return false }
+        return note.needsProcessing(improves: Self.improvesTranscript)
+    }
+
+    /// Runs what the end of a recording would have: the clean-up of the records not yet cleaned
+    /// up, then the summary. For a note that stopped without it (the app was killed, Claude failed).
+    func process() {
+        guard let note, needsProcessing else { return }
+        Log.write("note taker: processing a note that wasn't")
+        if note.ended == nil, let last = note.segments.map({ $0.end ?? $0.start }).max() {
+            // Stopped without an end (the app was killed): its last words are as good.
+            self.note?.ended = note.started.addingTimeInterval(last)
+            save()
+        }
+        if Self.improvesTranscript, !note.unimproved.isEmpty { improve(thenSummarize: true) } else { summarize() }
+    }
+
     // MARK: Editing
 
     func rename(_ name: String) {
         let name = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard note != nil, (name.isEmpty ? nil : name) != note?.name else { return }
-        // Clearing the field goes back to Claude's title.
-        note?.name = name.isEmpty || name == note?.title ? nil : name
+        // Clearing the field goes back to the meeting's title, else Claude's.
+        note?.name = name.isEmpty || name == note?.automaticTitle ? nil : name
         save()
     }
 
@@ -533,7 +616,7 @@ final class NoteTaker: ObservableObject {
         improving.insert(id)
         let started = Date()
         NoteClaude.run(arguments: NoteImproveProtocol.arguments(model: .current),
-                       input: NoteImproveProtocol.input(records, earlier: earlier), directory: workspace, timeout: 600) { [weak self] output in
+                       input: NoteImproveProtocol.input(records, earlier: earlier, meeting: note.meeting), directory: workspace, timeout: 600) { [weak self] output in
             guard let self else { return }
             improving.remove(id)
             switch output.map(NoteImproveProtocol.parse) ?? .failure(SummaryError(reason: "Claude didn't answer")) {
@@ -565,7 +648,7 @@ final class NoteTaker: ObservableObject {
         summarizing.insert(id)
         let started = Date()
         NoteClaude.run(arguments: NoteSummaryProtocol.arguments(model: .current),
-                       input: NoteSummaryProtocol.input(transcript: note.transcript, language: note.locale), directory: workspace) { [weak self] output in
+                       input: NoteSummaryProtocol.input(transcript: note.transcript, language: note.locale, meeting: note.meeting), directory: workspace) { [weak self] output in
             guard let self else { return }
             summarizing.remove(id)
             switch output.map(NoteSummaryProtocol.parse) ?? .failure(SummaryError(reason: "Claude didn't answer")) {
@@ -610,6 +693,146 @@ final class NoteTaker: ObservableObject {
             }
             update(id) { $0.answers = ($0.answers ?? []) + [NoteAnswer(question: question, answer: answer)] }
         }
+    }
+
+    // MARK: Screenshots
+
+    /// With the recording: the screen showing the call app's window, once an app is on a call
+    /// (see ShotWindows). A screen, so what the user shares of their own screen is taken too.
+    private func beginShots() {
+        endShots()
+        shotsDeclined = false
+        shotGuessed = false
+        guard Self.takesScreenshots, let note else { return shotChip = .off }
+        guard ScreenshotAccess.granted else {
+            shotChip = .needsPermission
+            ScreenshotsNotice.show()
+            return
+        }
+        ScreenshotsNotice.hide()
+        let shooter = NoteScreenshots(started: note.started, directory: store.audioDirectory(note.id))
+        let id = note.id
+        shooter.onShot = { [weak self] shot in
+            guard let self, self.note?.id == id else { return }
+            self.note?.shots = (self.note?.shots ?? []) + [shot]
+            self.save()
+        }
+        shooter.onMoveToScreen = { [weak self] id in
+            guard let self, self.shooter === shooter,
+                  let screen = NoteScreenshots.screens().first(where: { $0.id == id }) else { return }
+            self.chooseShotWindow(screen)
+        }
+        shooter.onState = { [weak self] state in
+            guard let self, self.shooter === shooter, let window = self.shotWindow else { return }
+            switch state {
+            case .capturing: self.shotChip = .capturing(window.label)
+            case .hidden: self.shotChip = .paused(window.label)
+            case .closed:
+                self.shotWindow = nil
+                self.shotChip = .closed
+            }
+        }
+        self.shooter = shooter
+        shotChip = .none
+        pickShotWindow()
+    }
+
+    private func endShots() {
+        ScreenshotsNotice.hide()
+        shooter?.stop()
+        shooter = nil
+        shotWindow = nil
+        shotWindows = []
+        shotChip = .off
+    }
+
+    /// Every 5 s while recording: the permission given meanwhile, the window list, and a window
+    /// for a call that started after the recording.
+    private func shotsTick() {
+        guard isRecording else { return }
+        guard Self.takesScreenshots else {
+            // Turned off in Settings during the recording.
+            if shotChip != .off { endShots() }
+            return
+        }
+        if shooter == nil {
+            if shotChip == .needsPermission, ScreenshotAccess.granted { beginShots() }
+            return
+        }
+        pickShotWindow()
+    }
+
+    /// Refreshes the screens and windows, and, unless the user chose or said no: the screen with
+    /// the call's window, else (nothing chosen yet) the screen with the pointer, as a guess the
+    /// call's screen replaces once it shows up.
+    private func pickShotWindow() {
+        Task {
+            let windows = await NoteScreenshots.windows()
+            guard self.shooter != nil else { return }
+            self.shotWindows = NoteScreenshots.screens() + windows
+            guard self.shotWindow == nil || self.shotGuessed, !self.shotsDeclined, !self.isPaused else { return }
+            let apps = Microphone.otherAppsRecording() ?? []
+            if let window = ShotWindows.autoWindow(in: windows, micApps: apps),
+               let screen = NoteScreenshots.screen(of: window) {
+                self.shotGuessed = false
+                if screen.id != self.shotWindow?.id { self.use(screen) }
+            } else if self.shotWindow == nil, let screen = NoteScreenshots.pointerScreen() {
+                self.shotGuessed = true
+                self.use(screen)
+            }
+        }
+    }
+
+    private func use(_ window: ShotWindow) {
+        shotWindow = window
+        shooter?.capture(window)
+        shotChip = isPaused ? .paused(window.label) : .capturing(window.label)
+    }
+
+    /// A screen or window chosen in the note window (or a screen the badge was dragged to); nil =
+    /// no screenshots of this recording.
+    func chooseShotWindow(_ window: ShotWindow?) {
+        guard isRecording else { return }
+        guard let window else {
+            Log.write("note taker: screenshots: not for this recording")
+            shooter?.stop()
+            shooter = nil
+            shotWindow = nil
+            shotsDeclined = true
+            shotChip = .declined
+            return
+        }
+        if shooter == nil { beginShots() }
+        guard shooter != nil else { return }
+        shotsDeclined = false
+        shotGuessed = false
+        use(window)
+        if isPaused { shooter?.pause() }
+    }
+
+    /// "Allow screenshots": the macOS prompt, or Privacy & Security; the 5 s tick notices the grant.
+    func allowScreenshots() {
+        ScreenshotsNotice.hide()
+        ScreenshotAccess.request()
+    }
+
+    /// The notification's Turn Off: screenshots off in Settings, from this recording on.
+    func turnOffScreenshots() {
+        Log.write("note taker: screenshots turned off")
+        UserDefaults.standard.set(false, forKey: Self.screenshotsKey)
+        endShots()
+    }
+
+    /// A screenshot's image file in the note shown.
+    func shotURL(_ shot: NoteShot) -> URL? {
+        note.map { store.url(of: shot, in: $0.id) }
+    }
+
+    func deleteShot(_ id: UUID) {
+        guard let note, let shot = note.shots?.first(where: { $0.id == id }) else { return }
+        try? FileManager.default.removeItem(at: store.url(of: shot, in: note.id))
+        update(note.id) { $0.shots?.removeAll { $0.id == id } }
+        Log.write("note taker: screenshot deleted")
     }
 
     /// Changes a note whether or not it is still the one shown.
@@ -731,6 +954,10 @@ struct NoteTakerView: View {
     @State private var copied = false
     @State private var confirmDelete = false
     @AppStorage("noteTakerHintDismissed") private var hintDismissed = false
+    /// Screenshots shown between the transcript lines; the toolbar toggle hides them.
+    @AppStorage("noteTakerShowShots") private var showShots = true
+    /// The screenshot shown large over the note, if any.
+    @State private var viewingShot: UUID?
     @AppStorage(NoteModel.key) private var model = NoteModel.sonnet
     @State private var titleEditing = false
     /// Where each cleaned-up line starts, worked out once per note and transcript.
@@ -761,6 +988,13 @@ struct NoteTakerView: View {
                 ModelDownloadCard(download: taker.downloadModel, cancel: taker.cancelAwaitingModel)
             }
         }
+        .overlay {
+            if viewingShot != nil {
+                ShotViewer(taker: taker, player: player, current: $viewingShot)
+                    .transition(.opacity)
+            }
+        }
+        .animation(.easeOut(duration: 0.15), value: viewingShot == nil)
         .onAppear {
             loadDrafts()
             loadAudio()
@@ -791,6 +1025,7 @@ struct NoteTakerView: View {
         search = ""
         searching = false
         showAnswers = false
+        viewingShot = nil
     }
 
     // MARK: Top
@@ -843,6 +1078,10 @@ struct NoteTakerView: View {
                 if let note = taker.note {
                     Chip(text: Self.day(note.started), icon: nil)
                     if let duration = note.duration { Chip(text: Self.elapsed(duration), icon: "clock") }
+                    if let meeting = note.meeting {
+                        Chip(text: Self.span(meeting), icon: "calendar")
+                            .help("Calendar meeting “\(meeting.title)”" + (meeting.calendar.map { " on \($0)" } ?? ""))
+                    }
                     if taker.canSwitchLanguage {
                         Menu {
                             ForEach([NoteLanguage.automatic] + NoteLanguage.parakeetByName, id: \.self) { code in
@@ -859,11 +1098,84 @@ struct NoteTakerView: View {
                     } else {
                         Chip(text: NoteLanguage.title(note.locale), icon: "globe")
                     }
+                    shotsChip
                 }
             }
+            invited
         }
         .padding(.horizontal, 24)
         .padding(.bottom, 14)
+    }
+
+    /// While recording: which window screenshots are taken of, and the menu to change it.
+    @ViewBuilder private var shotsChip: some View {
+        switch taker.shotChip {
+        case .off:
+            EmptyView()
+        case .needsPermission:
+            Button { taker.allowScreenshots() } label: { Chip(text: "Allow screenshots", icon: "camera.viewfinder") }
+                .buttonStyle(.plain)
+                .help("Screenshots during calls need the Screen Recording permission")
+        default:
+            Menu {
+                Section("Screens") {
+                    ForEach(taker.shotWindows.filter(\.isScreen)) { screen in
+                        Button(screen.title) { taker.chooseShotWindow(screen) }
+                    }
+                }
+                Section("Only One Window") {
+                    ForEach(taker.shotWindows.filter { !$0.isScreen }) { window in
+                        Button(window.label) { taker.chooseShotWindow(window) }
+                    }
+                }
+                Divider()
+                Button("Don't take screenshots") { taker.chooseShotWindow(nil) }
+            } label: {
+                Chip(text: Self.shotText(taker.shotChip), icon: "camera.viewfinder")
+            }
+            .menuStyle(.button)
+            .buttonStyle(.plain)
+            .menuIndicator(.hidden)
+            .fixedSize()
+            .help("The screen (or window) screenshots are taken of, when what it shows changes. Drag the badge at the bottom of the screen to another screen to switch.")
+        }
+    }
+
+    static func shotText(_ chip: NoteTaker.ShotChip) -> String {
+        func short(_ label: String) -> String { label.count > 34 ? String(label.prefix(33)) + "…" : label }
+        switch chip {
+        case .off, .needsPermission: return ""
+        case .none: return "Choose a screen"
+        case .declined: return "No screenshots"
+        case .capturing(let label): return short(label)
+        case .paused(let label): return short(label) + " (paused)"
+        case .closed: return "Choose again"
+        }
+    }
+
+    /// Who was invited to the note's meeting, under its chips.
+    @ViewBuilder private var invited: some View {
+        if let people = taker.note?.meeting?.attendees, !people.isEmpty {
+            let shown = people.prefix(8).map(\.label).joined(separator: ", ")
+            HStack(alignment: .firstTextBaseline, spacing: 5) {
+                Image(systemName: "person.2")
+                Text(people.count > 8 ? shown + " and \(people.count - 8) more" : shown)
+                    .lineLimit(2)
+            }
+            .font(.system(size: 12))
+            .foregroundStyle(.secondary)
+            .help(people.map { person in
+                if let name = person.name, let email = person.email { return "\(name) <\(email)>" }
+                return person.label
+            }.joined(separator: "\n"))
+        }
+    }
+
+    /// "12:00–12:30", the meeting's time in the calendar.
+    static func span(_ meeting: NoteMeeting) -> String {
+        let f = DateFormatter()
+        f.dateFormat = "HH:mm"
+        return "\(f.string(from: meeting.start))–\(f.string(from: meeting.end))"
     }
 
     private var tabs: some View {
@@ -918,6 +1230,25 @@ struct NoteTakerView: View {
                     .padding(.top, 10)
                     .padding(.bottom, 6)
             }
+            if taker.needsProcessing {
+                HStack(spacing: 10) {
+                    Image(systemName: "exclamationmark.circle").foregroundStyle(.orange)
+                    Text(taker.note?.summary == nil
+                         ? "Claude hasn't cleaned up this transcript or written its summary yet."
+                         : "Claude hasn't cleaned up all of this transcript yet.")
+                        .font(.system(size: 13))
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 8)
+                    Button("Process Now") { taker.process() }
+                        .controlSize(.small)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(Color.orange.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
+                .padding(.horizontal, 20)
+                .padding(.top, 10)
+            }
             if taker.isImproving {
                 HStack(spacing: 8) {
                     ProgressView().controlSize(.small)
@@ -954,6 +1285,12 @@ struct NoteTakerView: View {
                         .textFieldStyle(.plain)
                 } else {
                     Spacer()
+                }
+                if taker.note?.shots?.isEmpty == false {
+                    Button { showShots.toggle() } label: {
+                        Image(systemName: "photo.on.rectangle").opacity(showShots ? 1 : 0.4)
+                    }
+                    .help(showShots ? "Hide the screenshots" : "Show the screenshots")
                 }
                 Button { searching.toggle(); if !searching { search = "" } } label: {
                     Image(systemName: searching ? "xmark.circle.fill" : "magnifyingglass")
@@ -1019,6 +1356,29 @@ struct NoteTakerView: View {
         return zip(utterances, starts).map { ($0.speaker, $1, $0.text) }
     }
 
+    /// Where the screenshots go: on top, or under a line ("<record id>#<index>"). None while
+    /// searching or hidden by the toolbar toggle.
+    private var placedShots: (before: [NoteShot], after: [String: [NoteShot]]) {
+        guard showShots, search.isEmpty, let shots = taker.note?.shots, !shots.isEmpty else { return ([], [:]) }
+        var keys: [String] = []
+        var starts: [Double] = []
+        for item in visibleItems {
+            guard case .turn(let turn) = item else { continue }
+            for (index, line) in lines(of: turn).enumerated() {
+                keys.append("\(turn.id)#\(index)")
+                starts.append(line.start)
+            }
+        }
+        let placed = ShotPlacement.place(shots, after: starts)
+        return (placed.before, Dictionary(uniqueKeysWithValues: placed.after.map { (keys[$0.key], $0.value) }))
+    }
+
+    private func shotStrip(_ shots: [NoteShot]) -> some View {
+        ShotStrip(shots: shots, url: { taker.shotURL($0) },
+                  open: { shot in viewingShot = shot.id },
+                  delete: { shot in taker.deleteShot(shot.id) })
+    }
+
     /// The line the audio is playing now ("<record id>#<index>"), whose play button turns into pause.
     private var playingLine: String? {
         guard player.isPlaying, let note = taker.note else { return nil }
@@ -1050,6 +1410,8 @@ struct NoteTakerView: View {
                     // Found once per redraw: asked per line, it rebuilt every record for every line
                     // four times a second while playing (100% CPU on a long note).
                     let playing = playingLine
+                    let shots = placedShots
+                    if !shots.before.isEmpty { shotStrip(shots.before) }
                     ForEach(visibleItems) { item in
                         switch item {
                         case .turn(let turn):
@@ -1061,6 +1423,7 @@ struct NoteTakerView: View {
                                          play: playable ? { player.play(fromNoteTime: line.start) } : nil,
                                          playing: playing == "\(turn.id)#\(index)",
                                          pause: { player.pause() })
+                                if let after = shots.after["\(turn.id)#\(index)"] { shotStrip(after) }
                             }
                         case .pause(let pause): PauseView(pause: pause)
                         }
@@ -1117,7 +1480,10 @@ struct NoteTakerView: View {
             VStack(spacing: 12) {
                 Text(taker.isRecording ? "Claude writes the summary when you stop." : "No summary yet.")
                     .foregroundStyle(.secondary)
-                if !taker.isRecording, taker.note?.segments.isEmpty == false {
+                if taker.needsProcessing {
+                    Button("Process Now") { taker.process() }
+                        .help("Clean up the transcript, then write the summary")
+                } else if !taker.isRecording, taker.note?.segments.isEmpty == false {
                     Button("Write Summary") { taker.summarize() }
                 }
             }
